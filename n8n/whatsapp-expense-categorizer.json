@@ -1,0 +1,130 @@
+{
+  "name": "Áureo Finance · WhatsApp & Formulário -> Anthropic Claude -> PostgreSQL",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "aureo-despesa",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook-in",
+      "name": "Webhook Entrada (WhatsApp / Formulário)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "webhookId": "aureo-despesa-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normaliza payloads vindos da Evolution API, Meta WhatsApp Cloud API ou Formulário Web\nconst body = $input.first().json.body || $input.first().json;\n\nlet rawText = '';\nlet sender = '';\nlet userEmail = body.user_email || 'demo@aureo.app';\nlet channel = body.channel || 'whatsapp';\n\n// Evolution API\nif (body.data && body.data.message) {\n  rawText = body.data.message.conversation || body.data.message.extendedTextMessage?.text || '';\n  sender = body.data.key?.remoteJid || '';\n}\n// Meta Cloud API\nelse if (body.entry?.[0]?.changes?.[0]?.value?.messages?.[0]) {\n  const msg = body.entry[0].changes[0].value.messages[0];\n  rawText = msg.text?.body || '';\n  sender = msg.from || '';\n}\n// Formulário / Payload direto\nelse {\n  rawText = body.raw_text || body.text || body.message || '';\n  sender = body.sender || 'web-form';\n}\n\nconst today = new Date().toISOString().slice(0, 10);\nreturn [{\n  json: {\n    raw_text: String(rawText).trim(),\n    sender,\n    user_email: userEmail,\n    channel,\n    occurred_on: body.occurred_on || today,\n    client_mutation_id: body.client_mutation_id || `n8n-${Date.now()}`\n  }\n}];"
+      },
+      "id": "node-normalize",
+      "name": "Normalizar Mensagem",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ANTHROPIC_API_KEY }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.ANTHROPIC_MODEL || 'claude-sonnet-4-20250514', max_tokens: 500, temperature: 0.1, system: 'Você é um contador brasileiro sênior especializado em finanças pessoais (PF) e Microempresas (ME / Simples Nacional / Fator R). Analise a despesa ou receita enviada e responda EXCLUSIVAMENTE com um objeto JSON válido (sem markdown) contendo: description, amount (number), tx_type (expense|income), category, subcategory, cost_center (PF|PJ_ME), payment_method (pix|cartao_credito|cartao_debito|boleto|ted|dinheiro), is_fixed (boolean), is_recurring (boolean), is_deductible_me (boolean), confidence (0..1), rationale (1 frase objetiva em português).', messages: [{ role: 'user', content: `Data: ${$json.occurred_on}\\nMensagem recebida (${$json.channel}): ${$json.raw_text}` }] }) }}"
+      },
+      "id": "node-anthropic",
+      "name": "Anthropic Claude — Categorização Contábil",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [710, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const norm = $('Normalizar Mensagem').first().json;\nconst claudeResp = $input.first().json;\nconst rawTextBlock = (claudeResp.content || []).find(c => c.type === 'text')?.text || '{}';\nconst cleaned = rawTextBlock.replace(/^```(?:json)?\\s*|\\s*```$/g, '').trim();\n\nlet parsed = {};\ntry {\n  parsed = JSON.parse(cleaned);\n} catch {\n  parsed = {\n    description: norm.raw_text.slice(0, 60),\n    amount: 100,\n    tx_type: 'expense',\n    category: 'Outros',\n    cost_center: 'PF',\n    payment_method: 'pix',\n    is_fixed: false,\n    is_recurring: false,\n    is_deductible_me: false,\n    confidence: 0.6,\n    rationale: 'Fallback de parsing JSON no n8n.'\n  };\n}\n\nreturn [{\n  json: {\n    user_email: norm.user_email,\n    raw_text: norm.raw_text,\n    sender: norm.sender,\n    channel: norm.channel,\n    client_mutation_id: norm.client_mutation_id,\n    categorized: {\n      ...parsed,\n      occurred_on: norm.occurred_on\n    }\n  }\n}];"
+      },
+      "id": "node-validate",
+      "name": "Validar JSON Contábil",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.AUREO_API_URL || 'http://backend:8000') + '/api/webhooks/n8n/transaction' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Secret",
+              "value": "={{ $env.N8N_WEBHOOK_SECRET || 'aureo-dev-webhook-secret' }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}"
+      },
+      "id": "node-save-db",
+      "name": "Salvar no PostgreSQL (API Áureo)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1210, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true, whatsapp_reply: $json.whatsapp_reply, transaction: $json.transaction } }}",
+        "options": {}
+      },
+      "id": "node-respond",
+      "name": "Responder Confirmação",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1460, 300]
+    }
+  ],
+  "connections": {
+    "Webhook Entrada (WhatsApp / Formulário)": {
+      "main": [[{ "node": "Normalizar Mensagem", "type": "main", "index": 0 }]]
+    },
+    "Normalizar Mensagem": {
+      "main": [[{ "node": "Anthropic Claude — Categorização Contábil", "type": "main", "index": 0 }]]
+    },
+    "Anthropic Claude — Categorização Contábil": {
+      "main": [[{ "node": "Validar JSON Contábil", "type": "main", "index": 0 }]]
+    },
+    "Validar JSON Contábil": {
+      "main": [[{ "node": "Salvar no PostgreSQL (API Áureo)", "type": "main", "index": 0 }]]
+    },
+    "Salvar no PostgreSQL (API Áureo)": {
+      "main": [[{ "node": "Responder Confirmação", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

@@ -1,0 +1,64 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-aureo}
+      POSTGRES_USER: ${POSTGRES_USER:-aureo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aureo_change_password}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./backend/migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aureo} -d ${POSTGRES_DB:-aureo}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - aureo_net
+
+  backend:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-aureo}:${POSTGRES_PASSWORD:-aureo_change_password}@postgres:5432/${POSTGRES_DB:-aureo}
+      JWT_SECRET: ${JWT_SECRET:-change-this-jwt-secret-in-production}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-4-20250514}
+      N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-aureo-dev-webhook-secret}
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://vinileite.vexacode.com.br}
+    networks:
+      aureo_net:
+      n8n_n8n_net:
+        aliases:
+          - aureo-backend
+
+  frontend:
+    build:
+      context: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=n8n_n8n_net
+      - traefik.http.routers.aureo.rule=Host(`vinileite.vexacode.com.br`)
+      - traefik.http.routers.aureo.entrypoints=websecure
+      - traefik.http.routers.aureo.tls=true
+      - traefik.http.routers.aureo.tls.certresolver=le
+      - traefik.http.services.aureo.loadbalancer.server.port=80
+    networks:
+      - aureo_net
+      - n8n_n8n_net
+
+volumes:
+  pg_data:
+
+networks:
+  aureo_net:
+  n8n_n8n_net:
+    external: true

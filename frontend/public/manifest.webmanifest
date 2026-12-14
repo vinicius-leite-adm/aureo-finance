@@ -1,0 +1,37 @@
+{
+  "name": "Áureo Finance — Controle PF & ME",
+  "short_name": "Áureo",
+  "description": "PWA offline-first para controle financeiro pessoal, Fator R (ME), projeções e categorização contábil via Anthropic Claude.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "orientation": "portrait-primary",
+  "lang": "pt-BR",
+  "icons": [
+    {
+      "src": "/icon-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Nova Despesa IA",
+      "short_name": "Despesa IA",
+      "url": "/?action=quick-expense"
+    },
+    {
+      "name": "Simulador Fator R (ME)",
+      "short_name": "Fator R",
+      "url": "/?tab=fator-r"
+    }
+  ]
+}
