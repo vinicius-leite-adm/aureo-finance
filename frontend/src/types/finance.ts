@@ -147,6 +147,8 @@ export interface CashFlowAnalysis {
   unspent_essential_budget?: number;
   unidentified_card_count?: number;
   next_action?: {
+    id?: string;
+    tx_type?: "income" | "expense";
     title: string;
     detail: string;
     severity: "info" | "warning" | "danger" | "ok";

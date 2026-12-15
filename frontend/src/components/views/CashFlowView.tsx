@@ -26,7 +26,7 @@ import {
   transferPjToPf,
   updateTransaction,
 } from "../../lib/api";
-import { formatBRL, formatBRLCompact, formatDateBR, formatMonthLabel, maskMoney } from "../../lib/format";
+import { formatBRL, formatBRLCompact, formatDateBR, formatMonthLabel, formatPct, maskMoney, pluralize } from "../../lib/format";
 import type { Account, CashFlowAnalysis, CashFlowItem, FinanceScope, PjDreAnalysis, Transaction } from "../../types/finance";
 
 interface CashFlowViewProps {
@@ -160,7 +160,7 @@ export function CashFlowView({
     setPartialCardId(null);
     setPartialAmount("");
     setBusyMsg(
-      `Fatura paga: ${formatBRL(res.paid_amount)} (${res.paid_count} item(ns))` +
+      `Fatura paga: ${formatBRL(res.paid_amount)} (${pluralize(res.paid_count, "item", "itens")})` +
         (res.remaining_amount && res.remaining_amount > 0 ? ` · Restante aberto: ${formatBRL(res.remaining_amount)}` : "."),
     );
     onRefresh();
@@ -168,7 +168,7 @@ export function CashFlowView({
 
   const handleRefundStatement = async (cardId: string) => {
     const res = await refundCardStatement(cardId, month);
-    setBusyMsg(`Estorno realizado: ${formatBRL(res.refunded_amount)} devolvido para a conta (${res.refunded_count} itens).`);
+    setBusyMsg(`Estorno realizado: ${formatBRL(res.refunded_amount)} devolvido para a conta (${pluralize(res.refunded_count, "item", "itens")}).`);
     onRefresh();
   };
 
@@ -265,6 +265,15 @@ export function CashFlowView({
           >
             <ChevronRight className="h-4 w-4" />
           </button>
+          {month !== new Date().toISOString().slice(0, 7) && (
+            <button
+              type="button"
+              onClick={() => onMonthChange(new Date().toISOString().slice(0, 7))}
+              className="rounded-xl border border-white/12 bg-white/[0.06] px-2.5 py-2 text-xs font-semibold text-[#E8FF1F] hover:bg-white/[0.12] cursor-pointer"
+            >
+              Hoje
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -292,7 +301,7 @@ export function CashFlowView({
             className="flex items-center gap-1.5 rounded-xl bg-[#E8FF1F] px-3.5 py-2 text-xs font-semibold text-black cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>Agendar / Lançar</span>
+            <span>Novo Lançamento</span>
           </button>
         </div>
       </div>
@@ -311,15 +320,15 @@ export function CashFlowView({
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-2.5 text-xs text-zinc-300">
           {(cashflow.pending_future_months_count || 0) > 0 && (
             <span>
-              Parcelas/agendamentos futuros fora deste mês:{" "}
+              Parcelas e agendamentos futuros fora deste mês:{" "}
               <strong className="aureo-mono text-white">
-                {cashflow.pending_future_months_count} item(ns) ({formatBRL(cashflow.pending_future_months_amount || 0)})
+                {pluralize(cashflow.pending_future_months_count || 0, "item", "itens")} ({formatBRL(cashflow.pending_future_months_amount || 0)})
               </strong>
             </span>
           )}
           {(cashflow.unidentified_card_count || 0) > 0 && (
             <span className="text-amber-300">
-              {cashflow.unidentified_card_count} compra(s) no crédito sem cartão vinculado — edite para associar ao ciclo de fatura.
+              {pluralize(cashflow.unidentified_card_count || 0, "compra no crédito", "compras no crédito")} sem cartão vinculado — edite para associar ao ciclo de fatura.
             </span>
           )}
         </div>
@@ -636,7 +645,7 @@ export function CashFlowView({
               </h3>
             </div>
             <span className="rounded-full bg-indigo-500/20 px-3 py-1 text-xs font-semibold text-indigo-200 aureo-mono">
-              Anexo {pjDre.current_annex} · DAS {pjDre.effective_das_rate_pct}%
+              Anexo {pjDre.current_annex} · DAS {formatPct(pjDre.effective_das_rate_pct, 2)}
             </span>
           </div>
 

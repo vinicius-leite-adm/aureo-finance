@@ -23,7 +23,7 @@ import {
   updateVaultFolder,
   uploadVaultDoc,
 } from "../../lib/api";
-import { formatBRL, formatDateBR, formatDocType, formatFileSize } from "../../lib/format";
+import { formatBRL, formatDateBR, formatDocType, formatFileSize, pluralize } from "../../lib/format";
 import type { FinanceScope, FolderArtPreset, Transaction, VaultDocument, VaultFolder } from "../../types/finance";
 
 interface VaultViewProps {
@@ -324,7 +324,7 @@ export function VaultView({ scope, folders, documents, transactions = [], onRefr
               {isPj ? "Notas Fiscais, Guias DAS & Contratos PJ" : "IRPF, Comprovantes & Documentos PF"}
             </h2>
             <p className="mt-0.5 text-xs text-zinc-400">
-              {folders.length} pasta(s) personalizada(s) · {documents.length} documento(s) armazenado(s) com segurança
+              {pluralize(folders.length, "pasta personalizada", "pastas personalizadas")} · {pluralize(documents.length, "documento armazenado", "documentos armazenados")} com segurança
             </p>
           </div>
 
@@ -499,6 +499,16 @@ export function VaultView({ scope, folders, documents, transactions = [], onRefr
                           {folder.description}
                         </p>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveFolderFilter(folder.id);
+                          setViewMode("list");
+                        }}
+                        className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-[11px] font-medium text-zinc-300 hover:bg-white/[0.09] hover:text-white cursor-pointer"
+                      >
+                        Ver documentos ({fDocs.length})
+                      </button>
                     </div>
                   );
                 })}

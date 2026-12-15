@@ -169,6 +169,8 @@ class AureoApiV3Tests(unittest.TestCase):
         self.assertTrue(all(d["scope"] == "PF" for d in pf["vault_documents"]))
         # Nenhuma despesa/receita PF deve vir marcada como dedutivel ME
         self.assertTrue(all(not t["is_deductible_me"] for t in pf["transactions"]))
+        if pf["cashflow"].get("next_action"):
+            self.assertIn(pf["cashflow"]["next_action"]["tx_type"], ("expense", "income"))
 
         st_pj, pj = self._req("GET", "/api/dashboard?scope=PJ_ME", headers=headers)
         self.assertEqual(st_pj, 200)

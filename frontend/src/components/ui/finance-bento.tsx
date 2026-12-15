@@ -77,12 +77,16 @@ export interface FinanceBentoProps
   avatarAlt?: string;
   /** As moedas do seletor; a primeira é a dos dados. Com uma só, o seletor some. */
   currencies?: FinanceBentoCurrency[];
+  /** Mascara todos os valores monetários com asteriscos. */
+  hideValues?: boolean;
+  /** Callback opcional ao clicar no card A pagar. */
+  onOpenCashflow?: () => void;
 }
 
 /* As cores ficam aqui, para o CSS e os gráficos usarem as mesmas. */
 const ACC = "#E8FF1F"; // o acento: as altas, o fôlego, as metas e a coluna de hoje
-const T2 = "rgba(255,255,255,.56)";
-const T3 = "rgba(255,255,255,.38)";
+const T2 = "rgba(255,255,255,.68)";
+const T3 = "rgba(255,255,255,.48)";
 const HAIR = "rgba(255,255,255,.14)";
 const COL = { fiat: "#FFFFFF", stocks: "#A9B2FF", crypto: "#FFB37A" };
 const SPEND = "#FFD0E6"; // as saídas do fluxo de caixa
@@ -96,13 +100,9 @@ const GR = {
   lime: { top: "#f4ffb8", base: "#a3c400", bottom: "#c9e03a", core: "#121700" },
 };
 type Gradient = (typeof GR)[keyof typeof GR];
-// a Geist do next/font (o create-next-app já a carrega nessas variáveis) ou, sem ela, a do Google Fonts
 const SANS = "var(--font-geist-sans, Geist), ui-sans-serif, system-ui, -apple-system, sans-serif";
 const MONO = 'var(--font-geist-mono, "Geist Mono"), ui-monospace, monospace';
 
-// O React 19 sobe uma <style> com href e precedence para o <head>, uma vez só para todos os painéis. O React 18 não
-// conhece isso: lá ela vai ao lado do painel, escondida e com o CSS cru, porque como filho de texto o SSR do 18
-// escaparia as aspas e quebraria os seletores.
 const HOISTS_STYLES = Number(React.version.split(".")[0]) >= 19;
 
 function FinanceBentoStyles() {
@@ -122,17 +122,24 @@ export function FinanceBento({
   avatar,
   avatarAlt = "Perfil",
   currencies = BRL,
+  hideValues = false,
+  onOpenCashflow,
   className,
   ...props
 }: FinanceBentoProps) {
   const ref = React.useRef<HTMLDivElement>(null);
-  // a casca (o topo e os cartões vazios) sai já no HTML do servidor, e o painel não pula quando os gráficos entram
+  const cashflowCbRef = React.useRef(onOpenCashflow);
+  cashflowCbRef.current = onOpenCashflow;
   const html = markup({ title, subtitle, avatar, avatarAlt, currencies: currencies.length > 1 });
   React.useEffect(() => {
     const root = ref.current;
     if (!root) return;
-    return mount(root, data, currencies);
-  }, [data, currencies, html]);
+    return mount(root, data, currencies, {
+      hideValues,
+      onOpenCashflow: () => cashflowCbRef.current?.(),
+      hasCashflowHandler: Boolean(cashflowCbRef.current),
+    });
+  }, [data, currencies, html, hideValues]);
   return (
     <>
       <FinanceBentoStyles />
@@ -180,35 +187,22 @@ type Point = Balance & { l: string };
 const PERIODS: Period[] = ["1M", "3M", "12M", "Tudo"];
 const MONTHS = ["jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"];
 const DAY = 864e5;
-const NS = "http://www.w3.org/2000/svg";
-// o total do patrimônio em pontos: 5 × 7 por algarismo (1 × 7 no ponto e na vírgula)
-const DOTS: Record<string, string[]> = {
-  "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
-  "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
-  "2": ["01110", "10001", "00001", "00010", "00100", "01000", "11111"],
-  "3": ["11111", "00010", "00100", "00010", "00001", "10001", "01110"],
-  "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
-  "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
-  "6": ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
-  "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
-  "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
-  "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
-  R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
-  U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
-  S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
-  $: ["00100", "01111", "10100", "01110", "00101", "11110", "00100"],
-  "€": ["00111", "01000", "11110", "01000", "11110", "01000", "00111"],
-  ".": ["0", "0", "0", "0", "0", "0", "1"],
-  ",": ["0", "0", "0", "0", "0", "1", "1"],
-  "−": ["000", "000", "000", "111", "000", "000", "000"],
-  " ": ["00", "00", "00", "00", "00", "00", "00"],
-};
-const DOT_COLS = 60;
 
 // um prefixo por painel nos ids do SVG (degradês e máscara): com dois painéis na página, cada um usa os seus
 let seq = 0;
 
-function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBentoCurrency[]): () => void {
+interface MountOpts {
+  hideValues?: boolean;
+  onOpenCashflow?: () => void;
+  hasCashflowHandler?: boolean;
+}
+
+function mount(
+  root: HTMLElement,
+  data: FinanceBentoData,
+  currencies: FinanceBentoCurrency[],
+  opts: MountOpts = {},
+): () => void {
   let alive = true;
   // se o React trocar a casca (outro título, por exemplo), o que este mount deixou agendado não mexe na nova
   const shell = root.firstElementChild;
@@ -227,12 +221,6 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
   const uid = "fpb" + ++seq;
   const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const ease = (t: number) => 1 - Math.pow(1 - t, 3);
-  const el = (tag: string, attrs: Record<string, string | number>, parent: Element) => {
-    const e = document.createElementNS(NS, tag);
-    for (const k in attrs) e.setAttribute(k, String(attrs[k]));
-    parent.appendChild(e);
-    return e;
-  };
 
   /* ---------- estado, números e datas ---------- */
   const S = { period: "12M" as Period, ccy: currencies[0] };
@@ -240,6 +228,7 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
     v.toLocaleString("pt-BR", { minimumFractionDigits: dec, maximumFractionDigits: dec });
   // na moeda da tela; compact abrevia em mil e mi
   const money = (v: number, compact = false) => {
+    if (opts.hideValues) return S.ccy.symbol + " •••••";
     const x = v * S.ccy.rate, a = Math.abs(x), s = (x < 0 ? "−" : "") + S.ccy.symbol + " ";
     if (compact && a >= 1e6) return s + num(a / 1e6, a >= 1e7 ? 0 : 1) + " mi";
     if (compact && a >= 1000) return s + num(a / 1000, a >= 10000 ? 0 : 1) + " mil";
@@ -312,78 +301,28 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
   const bg = (g: Gradient) =>
     `<div class="fpb-g" style="background:linear-gradient(180deg,${g.top} 0%,${g.base} 36%,${g.base} 74%,${g.bottom} 100%)"></div><div class="fpb-core" style="background:${g.core}"></div>`;
   // uma curva suave pelos pontos (Catmull-Rom em Bézier)
-  function smoothPath(P: [number, number][], move = true) {
+  const smoothPath = (P: [number, number][], move = true) => {
+    if (!P.length) return "";
     let d = (move ? "M" : "L") + `${P[0][0]},${P[0][1]}`;
     for (let i = 0; i < P.length - 1; i++) {
       const p0 = P[i - 1] || P[i], p1 = P[i], p2 = P[i + 1], p3 = P[i + 2] || p2, k = 0.17;
       d += `C${p1[0] + (p2[0] - p0[0]) * k},${p1[1] + (p2[1] - p0[1]) * k} ${p2[0] - (p3[0] - p1[0]) * k},${p2[1] - (p3[1] - p1[1]) * k} ${p2[0]},${p2[1]}`;
     }
     return d;
-  }
-  const polar = (r: number, a: number) => [r * Math.cos((a * Math.PI) / 180), r * Math.sin((a * Math.PI) / 180)];
-
-  // o total em pontos, que se acendem coluna a coluna enquanto o número conta
-  function dotNumber(host: HTMLElement) {
-    const svg = el("svg", { class: "fpb-dots", "aria-hidden": "true" }, host);
-    let cells: [number, number, SVGElement][] = [], pitch = 0, text = "", frame = 0, cur = 0;
-    const build = (p: number) => {
-      pitch = p;
-      svg.textContent = "";
-      cells = [];
-      for (let c = 0; c < DOT_COLS; c++)
-        for (let r = 0; r < 7; r++) {
-          const ci = el("circle", { cx: c * p + p / 2, cy: r * p + p / 2, r: p * 0.36, fill: "#fff", opacity: 0 }, svg);
-          ci.style.transitionDelay = c * 7 + "ms";
-          cells.push([c, r, ci]);
-        }
-    };
-    const set = (t: string) => {
-      text = t;
-      const on = new Set<number>();
-      let x = 0;
-      for (const ch of t) {
-        const g = DOTS[ch] ?? DOTS[" "], w = g[0].length;
-        for (let r = 0; r < 7; r++) for (let k = 0; k < w; k++) if (g[r][k] === "1") on.add((x + k) * 8 + r);
-        x += w + 1;
-      }
-      const used = Math.max(1, x - 1);
-      for (const [c, r, ci] of cells) {
-        const v = on.has(c * 8 + r);
-        ci.setAttribute("opacity", v ? "1" : c < used ? ".08" : "0");
-        ci.style.transform = v ? "none" : "scale(.55)";
-      }
-      svg.setAttribute("width", String(used * pitch));
-      svg.setAttribute("height", String(7 * pitch));
-      svg.setAttribute("viewBox", `0 0 ${used * pitch} ${7 * pitch}`);
-    };
-    return {
-      size(p: number) {
-        if (p === pitch) return;
-        build(p);
-        if (text) set(text);
-      },
-      count(to: number, dur = 900) {
-        cancelAnimationFrame(frame);
-        const from = cur, t0 = performance.now();
-        const f = (now: number) => {
-          const t = reduce ? 1 : Math.min(1, (now - t0) / dur);
-          cur = from + (to - from) * ease(t);
-          const s = (cur < 0 ? "−" : "") + S.ccy.symbol + num(Math.round(Math.abs(cur) * S.ccy.rate));
-          if (s !== text) set(s);
-          if (t < 1) frame = raf(f);
-        };
-        frame = raf(f);
-      },
-    };
-  }
+  };
 
   // um número que conta do que está na tela até o novo
   const shown = new WeakMap<HTMLElement, number>(), tweens = new WeakMap<HTMLElement, number>();
   function tween(node: HTMLElement, to: number, fmt: (v: number) => string, dur = 900) {
+    if (opts.hideValues || reduce) {
+      shown.set(node, to);
+      node.textContent = fmt(to);
+      return;
+    }
     const from = shown.get(node) ?? 0, t0 = performance.now();
     cancelAnimationFrame(tweens.get(node) ?? 0);
     const f = (now: number) => {
-      const t = reduce ? 1 : Math.min(1, (now - t0) / dur), v = from + (to - from) * ease(t);
+      const t = Math.min(1, (now - t0) / dur), v = from + (to - from) * ease(t);
       shown.set(node, v);
       node.textContent = fmt(v);
       if (t < 1) tweens.set(node, raf(f));
@@ -412,69 +351,78 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
 
   /* ================= os cartões ================= */
 
-  /* ---- Patrimônio: a faixa das três classes ---- */
+  /* ---- Patrimônio: linha simples com escala Y legível e preenchimento por classe ---- */
   const nw = $(".fpb-nw");
   nw.innerHTML = `${bg(GR.blue)}<div class="fpb-body">
   <div class="fpb-row fpb-nw-head" style="justify-content:space-between"><div class="fpb-ttl">Patrimônio</div>
     <div class="fpb-legend"><span><i style="background:${COL.fiat}"></i>Caixa</span><span><i style="background:${COL.stocks}"></i>Ações</span><span><i style="background:${COL.crypto}"></i>Cripto</span></div></div>
-  <div class="fpb-row fpb-nw-total" style="margin-top:16px;align-items:flex-end;gap:16px"><div class="fpb-nwn"></div><span class="fpb-sr fpb-nwv"></span>
-    <div style="padding-bottom:6px"><div class="fpb-delta fpb-nwd"></div><div class="fpb-muted fpb-nwc" style="margin-top:3px"></div></div></div>
-  <svg class="fpb-nws" style="position:absolute;left:0;right:0;bottom:0" aria-hidden="true"></svg></div><div class="fpb-rim"></div>`;
-  const nwNum = dotNumber($(".fpb-nwn"));
-  const pitchFor = () => (nw.clientWidth < 460 ? 5.4 : 7);
+  <div class="fpb-row fpb-nw-total" style="margin-top:12px;align-items:flex-end;gap:14px"><div class="fpb-big fpb-mono fpb-nw-num" style="font-size:clamp(30px,3.6vw,42px);line-height:1.02;letter-spacing:-.03em">${money(0)}</div><span class="fpb-sr fpb-nwv"></span>
+    <div style="padding-bottom:3px"><div class="fpb-delta fpb-nwd"></div><div class="fpb-muted fpb-nwc" style="margin-top:2px"></div></div></div>
+  <svg class="fpb-nws" style="position:absolute;left:0;right:0;bottom:4px" aria-hidden="true"></svg></div><div class="fpb-rim"></div>`;
   let nwGrow = 0, nwFrame = 0, D: Point[] = [];
   function drawNW() {
-    const svg = $<SVGSVGElement>(".fpb-nws"), W = nw.clientWidth, Hh = 226, top = 26, bot = 26;
-    const mid = top + (Hh - top - bot) / 2, half = (Hh - top - bot) / 2;
+    const svg = $<SVGSVGElement>(".fpb-nws"), W = nw.clientWidth, Hh = 224, top = 16, bot = 28, padR = 18;
     svg.setAttribute("width", String(W));
     svg.setAttribute("height", String(Hh));
     svg.setAttribute("viewBox", `0 0 ${W} ${Hh}`);
-    const n = D.length, tots = D.map(total), mx = Math.max(...tots, 0), mn = Math.min(...tots, 0);
-    const floor = mx > mn ? mn - (mx - mn) * 0.9 : mn / 2;
-    const span = Math.max(1, mx - floor);
-    // a espessura da faixa sobe do piso ao maior total: as diferenças entre os meses aparecem
-    const k = (p: Balance) => {
-      const tp = total(p);
-      return tp > 0 ? (((tp - floor) / span) * half * 2) / tp : 0;
-    };
-    const X = (i: number) => -20 + (i / Math.max(1, n - 1)) * (W + 40);
-    // cresce a partir da linha do meio
+    const n = D.length;
+    if (!n) return;
+    const tots = D.map(total);
+    const { top: maxVal, ticks } = scale(Math.max(100, ...tots), 3);
+    const axisLabels = ticks.map(t => (opts.hideValues ? "•••" : axis(t)));
+    const L = Math.max(46, 22 + Math.max(...axisLabels.map(l => l.length)) * 6);
+    const baseY = Hh - bot, plotH = Math.max(40, baseY - top);
+    const X = (i: number) => L + (i / Math.max(1, n - 1)) * Math.max(20, W - L - padR);
     const g = ease(nwGrow);
-    const lay = D.map(p => {
-      const q = (k(p) * g) / 2, f = p.fiat * q, s = p.stocks * q, c = p.crypto * q;
-      return { f, fs: f + s, fsc: f + s + c };
-    });
-    const band = (key: "f" | "fs" | "fsc") => {
-      const T = D.map((_, i): [number, number] => [X(i), mid - lay[i][key]]);
-      const B = D.map((_, i): [number, number] => [X(i), mid + lay[i][key]]).reverse();
-      return smoothPath(T) + smoothPath(B, false) + "Z";
+    const Y = (val: number) => baseY - Math.max(0, Math.min(1, val / maxVal)) * g * plotH;
+
+    const areaLayer = (vals: number[], fill: string, op: number) => {
+      const P = vals.map((v, i): [number, number] => [X(i), Y(v)]);
+      const d = `${smoothPath(P)}L${X(n - 1)},${baseY}L${X(0)},${baseY}Z`;
+      return `<path d="${d}" fill="${fill}" fill-opacity="${op}"/>`;
     };
-    const marks = [Math.round((n - 1) * 0.18), Math.round((n - 1) * 0.55), n - 1];
+
+    const totalPts = tots.map((v, i): [number, number] => [X(i), Y(v)]);
+    const topLine = smoothPath(totalPts);
+    const tickMarks = [0, Math.round((n - 1) * 0.5), n - 1].filter((v, idx, arr) => arr.indexOf(v) === idx);
+    const lastIdx = n - 1;
+    const lastV = money(tots[lastIdx], true);
+    const lastW = Math.max(72, lastV.length * 6.5 + 16);
+    const lastX = Math.min(W - lastW / 2 - 4, Math.max(L + lastW / 2, X(lastIdx)));
+    const lastY = Math.max(top + 12, Y(tots[lastIdx]) - 18);
+
     svg.innerHTML = `
-    <defs><linearGradient id="${uid}-nwf" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity=".0"/><stop offset=".25" stop-color="#fff" stop-opacity="1"/></linearGradient>
-      <mask id="${uid}-nwm"><rect width="${W}" height="${Hh}" fill="url(#${uid}-nwf)"/></mask></defs>
-    <g mask="url(#${uid}-nwm)"><path d="${band("fsc")}" fill="${COL.crypto}" opacity=".95"/><path d="${band("fs")}" fill="${COL.stocks}"/><path d="${band("f")}" fill="${COL.fiat}" opacity=".95"/></g>
-    ${marks
-      .map((i, j) => {
-        const v = money(total(D[i]), true), l = D[i].l;
-        const wt = Math.max(68, v.length * 6.6 + 16), wb = Math.max(60, l.length * 6.3 + 16), hw = Math.max(wt, wb) / 2;
-        const x = Math.min(W - hw - 2, Math.max(hw + 2, X(i)));
-        return `<g style="opacity:${g > 0.6 ? 1 : 0};transition:opacity .4s ${j * 0.08}s">
-      <line x1="${x}" x2="${x}" y1="${top - 4}" y2="${Hh - bot + 4}" stroke="rgba(0,0,0,.55)" stroke-width="1.5"/>
-      <rect x="${x - wt / 2}" y="${top - 14}" width="${wt}" height="22" rx="11" fill="#000"/><text x="${x}" y="${top + 1}" text-anchor="middle" font-size="11" font-weight="600" fill="#fff">${esc(v)}</text>
-      <rect x="${x - wb / 2}" y="${Hh - bot - 8}" width="${wb}" height="22" rx="11" fill="#000"/><text x="${x}" y="${Hh - bot + 7}" text-anchor="middle" font-size="10.5" font-weight="500" fill="rgba(255,255,255,.7)">${esc(l)}</text></g>`;
+    ${ticks
+      .map((v, idx) => {
+        const u = v / S.ccy.rate;
+        const yy = baseY - (u / maxVal) * plotH;
+        return `<line x1="${L}" x2="${W - padR}" y1="${yy}" y2="${yy}" stroke="${HAIR}" stroke-dasharray="${v === 0 ? "" : "3 3"}"/>
+        <text x="${L - 8}" y="${yy + 3.5}" text-anchor="end" font-size="10" fill="${T3}">${esc(axisLabels[idx])}</text>`;
       })
       .join("")}
-    <line class="fpb-hl" y1="${top}" y2="${Hh - bot}" stroke="#fff" stroke-width="1.5" opacity="0"/>
-    <rect width="${W}" height="${Hh}" fill="transparent" class="fpb-hit"/>`;
+    ${areaLayer(D.map(p => p.fiat + p.stocks + p.crypto), COL.crypto, 0.2)}
+    ${areaLayer(D.map(p => p.fiat + p.stocks), COL.stocks, 0.24)}
+    ${areaLayer(D.map(p => p.fiat), COL.fiat, 0.16)}
+    <path d="${topLine}" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    ${tickMarks
+      .map(i => `<text x="${X(i)}" y="${Hh - 8}" text-anchor="${i === 0 ? "start" : i === n - 1 ? "end" : "middle"}" font-size="10.5" font-weight="500" fill="${T2}">${esc(D[i].l)}</text>`)
+      .join("")}
+    <g style="opacity:${g > 0.7 ? 1 : 0};transition:opacity .35s">
+      <circle cx="${X(lastIdx)}" cy="${Y(tots[lastIdx])}" r="4.5" fill="${ACC}" stroke="#000" stroke-width="1.8"/>
+      <rect x="${lastX - lastW / 2}" y="${lastY - 11}" width="${lastW}" height="21" rx="10.5" fill="rgba(0,0,0,.85)" stroke="rgba(255,255,255,.16)"/>
+      <text x="${lastX}" y="${lastY + 3}" text-anchor="middle" font-size="10.5" font-weight="600" fill="#fff">${esc(lastV)}</text>
+    </g>
+    <line class="fpb-hl" y1="${top}" y2="${baseY}" stroke="#fff" stroke-width="1.4" stroke-opacity=".65" opacity="0"/>
+    <rect x="${L}" y="0" width="${Math.max(10, W - L)}" height="${Hh}" fill="transparent" class="fpb-hit"/>`;
     const hit = svg.querySelector<SVGRectElement>(".fpb-hit")!, hl = svg.querySelector<SVGLineElement>(".fpb-hl")!;
     hit.onpointermove = e => {
       const r = svg.getBoundingClientRect(), z = r.width / W, x = (e.clientX - r.left) / z;
-      const i = Math.max(0, Math.min(n - 1, Math.round(((x + 20) / (W + 40)) * (n - 1)))), p = D[i];
+      const spanX = Math.max(1, W - L - padR);
+      const i = Math.max(0, Math.min(n - 1, Math.round(((x - L) / spanX) * (n - 1)))), p = D[i];
       hl.setAttribute("x1", String(X(i)));
       hl.setAttribute("x2", String(X(i)));
       hl.setAttribute("opacity", "1");
-      showTip(r.left + X(i) * z, r.top + (mid - lay[i].fsc) * z, p.l, [
+      showTip(r.left + X(i) * z, r.top + Y(total(p)) * z, p.l, [
         ["Cripto", money(p.crypto), COL.crypto],
         ["Ações", money(p.stocks), COL.stocks],
         ["Caixa", money(p.fiat), COL.fiat],
@@ -488,8 +436,9 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
   }
   function updateNW() {
     D = series();
+    if (!D.length) return;
     const a = total(D[0]), b = total(D[D.length - 1]);
-    nwNum.count(b);
+    tween($(".fpb-nw-num"), b, x => money(x));
     $(".fpb-nwv").textContent = money(b);
     const delta = $(".fpb-nwd");
     const nwPct = a > 0 ? ((b - a) / a) * 100 : 0;
@@ -507,28 +456,39 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
     nwFrame = raf(f);
   }
 
-  /* ---- Alocação: meio mostrador de tracinhos ---- */
+  /* ---- Alocação: barra horizontal proporcional + lista ---- */
   const al = $(".fpb-alloc");
-  al.innerHTML = `${bg(GR.graph)}<div class="fpb-body">
-  <div class="fpb-row" style="justify-content:space-between"><div class="fpb-ttl">Alocação</div>${data.target ? `<span class="fpb-chip" style="background:rgba(255,255,255,.12)">${esc(data.target)}</span>` : ""}</div>
-  <svg class="fpb-alg" width="300" height="168" viewBox="-150 -150 300 168" style="position:absolute;left:50%;margin-left:-150px;top:70px" aria-hidden="true"></svg>
-  <div class="fpb-all" style="position:absolute;left:24px;right:24px;bottom:20px"></div></div><div class="fpb-rim"></div>`;
+  al.innerHTML = `${bg(GR.graph)}<div class="fpb-body" style="display:flex;flex-direction:column;justify-content:space-between">
+  <div>
+    <div class="fpb-row" style="justify-content:space-between"><div class="fpb-ttl">Alocação</div>${data.target ? `<span class="fpb-chip" style="background:rgba(255,255,255,.12)">${esc(data.target)}</span>` : ""}</div>
+    <div class="fpb-al-sum" style="margin-top:22px"></div>
+    <div class="fpb-al-bar" style="margin-top:16px"></div>
+  </div>
+  <div class="fpb-all"></div></div><div class="fpb-rim"></div>`;
   function updateAlloc() {
     const p = D[D.length - 1], rawT = total(p), t = rawT > 0 ? rawT : 1;
     const fr = rawT > 0
       ? { stocks: p.stocks / t, crypto: p.crypto / t, fiat: p.fiat / t }
       : { stocks: 0, crypto: 0, fiat: 1 };
-    const n = 56;
-    let s = "";
-    for (let i = 0; i <= n; i++) {
-      const f = i / n, a = 180 + f * 180;
-      const cls = f <= fr.stocks ? "stocks" : f <= fr.stocks + fr.crypto ? "crypto" : "fiat";
-      const [x1, y1] = polar(136, a), [x2, y2] = polar(i % 7 === 0 ? 112 : 118, a);
-      s += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${COL[cls]}" stroke-opacity="${cls === "fiat" ? 0.35 : 1}" stroke-width="3.2" stroke-linecap="round"${reduce ? "" : ` style="opacity:0;animation:fpb-tk .4s ${i * 12}ms forwards"`}/>`;
-    }
     const inv = rawT > 0 ? Math.round((fr.stocks + fr.crypto) * 100) : 0;
-    s += `<text y="-22" text-anchor="middle" font-weight="200" font-size="52" fill="#fff" letter-spacing="-2">${inv}<tspan font-size="17" dy="-24" fill="${T2}">%</tspan></text><text y="0" text-anchor="middle" font-size="12" font-weight="500" fill="${T3}">investido</text>`;
-    $(".fpb-alg").innerHTML = s;
+    $(".fpb-al-sum").innerHTML = `<div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+      <span class="fpb-big fpb-mono" style="font-size:44px">${inv}%</span>
+      <span class="fpb-muted" style="font-size:13px">${inv === 0 ? "100% em caixa líquido" : "em renda variável"}</span>
+    </div>`;
+    const barSegments: [string, number, keyof typeof COL][] = [
+      ["Ações", fr.stocks, "stocks"],
+      ["Cripto", fr.crypto, "crypto"],
+      ["Caixa", fr.fiat, "fiat"],
+    ];
+    $(".fpb-al-bar").innerHTML = `<div style="display:flex;gap:3px;height:14px;width:100%;border-radius:999px;overflow:hidden;background:rgba(255,255,255,.08);padding:2px">
+      ${barSegments
+        .filter(([, f]) => f > 0.005)
+        .map(
+          ([lbl, f, c]) =>
+            `<div title="${esc(lbl)}: ${Math.round(f * 100)}%" style="width:${(f * 100).toFixed(2)}%;height:100%;border-radius:999px;background:${COL[c]};opacity:${c === "fiat" ? 0.85 : 1};transition:width .6s var(--fpb-ease)"></div>`,
+        )
+        .join("")}
+    </div>`;
     const rows: [string, number, number, keyof typeof COL][] = [
       ["Ações", rawT > 0 ? fr.stocks : 0, p.stocks, "stocks"],
       ["Cripto", rawT > 0 ? fr.crypto : 0, p.crypto, "crypto"],
@@ -537,7 +497,7 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
     $(".fpb-all").innerHTML = rows
       .map(
         ([k, f, v, c], i) =>
-          `<div class="fpb-row" style="height:30px;${i ? "border-top:1px solid rgba(255,255,255,.1)" : ""}"><i style="width:8px;height:8px;border-radius:50%;background:${COL[c]}"></i><span style="flex:1;font-size:13px;font-weight:600">${k}</span><span class="fpb-mono fpb-muted" style="width:44px;text-align:right">${Math.round(f * 100)}%</span><span class="fpb-mono" style="width:84px;text-align:right;font-size:13px">${money(v)}</span></div>`,
+          `<div class="fpb-row" style="height:32px;${i ? "border-top:1px solid rgba(255,255,255,.1)" : ""}"><i style="width:8px;height:8px;border-radius:50%;background:${COL[c]}"></i><span style="flex:1;font-size:13px;font-weight:600">${k}</span><span class="fpb-mono fpb-muted" style="width:44px;text-align:right">${Math.round(f * 100)}%</span><span class="fpb-mono" style="width:94px;text-align:right;font-size:13px">${money(v)}</span></div>`,
       )
       .join("");
   }
@@ -546,7 +506,7 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
   const ret = $(".fpb-ret");
   ret.innerHTML = `${bg(GR.lime)}<div class="fpb-body"><div class="fpb-row" style="justify-content:space-between"><div class="fpb-cap">Rentabilidade</div><span class="fpb-chip fpb-rtc"></span></div>
   <div style="position:absolute;left:22px;bottom:32px;display:flex;align-items:center;gap:8px"><svg class="fpb-rta" width="30" height="36" viewBox="0 0 34 40" aria-hidden="true"><path d="M17 37V5M5 17L17 5l12 12" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    <span class="fpb-big fpb-rtv" style="font-size:52px">0%</span></div>
+    <span class="fpb-big fpb-rtv" style="font-size:48px">0%</span></div>
   <div class="fpb-muted fpb-rtp" style="position:absolute;left:24px;bottom:14px;font-size:11.5px"></div></div><div class="fpb-rim"></div>`;
   function updateRet() {
     const a = D[0].stocks + D[0].crypto, b = D[D.length - 1].stocks + D[D.length - 1].crypto;
@@ -561,7 +521,7 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
   /* ---- Caixa livre, com o fôlego em tracinhos (12 meses) ---- */
   const cash = $(".fpb-cash");
   cash.innerHTML = `<div class="fpb-body"><div class="fpb-row" style="justify-content:space-between"><div class="fpb-cap">Caixa livre</div><span class="fpb-muted">Fôlego</span></div>
-  <div class="fpb-row" style="margin-top:14px;align-items:baseline;justify-content:space-between"><span class="fpb-big fpb-csv" style="font-size:38px">0</span><span class="fpb-mono" style="font-size:20px;font-weight:500"><span class="fpb-crw">0</span><span class="fpb-muted" style="font-size:12px"> meses</span></span></div>
+  <div class="fpb-row" style="margin-top:14px;align-items:baseline;justify-content:space-between"><span class="fpb-big fpb-csv" style="font-size:36px">${money(0)}</span><span class="fpb-mono" style="font-size:20px;font-weight:500"><span class="fpb-crw">0</span><span class="fpb-muted" style="font-size:12px"> meses</span></span></div>
   <svg class="fpb-cst" height="22" style="position:absolute;left:24px;bottom:22px;width:calc(100% - 48px)" aria-hidden="true"></svg></div>`;
   function updateCash() {
     const v = data.cash.free, spend = data.cash.monthlySpend;
@@ -579,6 +539,19 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
 
   /* ---- A pagar ---- */
   const pay = $(".fpb-pay");
+  if (opts.hasCashflowHandler) {
+    pay.style.cursor = "pointer";
+    pay.setAttribute("role", "button");
+    pay.setAttribute("tabindex", "0");
+    pay.setAttribute("title", "Abrir Fluxo de Caixa completo");
+    pay.onclick = () => opts.onOpenCashflow?.();
+    pay.onkeydown = (e: KeyboardEvent) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        opts.onOpenCashflow?.();
+      }
+    };
+  }
   function updatePay() {
     const sum = data.payments_all_total ?? data.payments.reduce((a, p) => a + p.amount, 0);
     const totalCount = data.payments_all_count ?? data.payments.length;
@@ -586,15 +559,15 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
     pay.innerHTML = `<div class="fpb-body" style="padding-bottom:14px"><div class="fpb-row" style="justify-content:space-between"><div class="fpb-cap">A pagar</div><span class="fpb-mono fpb-muted">${money(sum)}</span></div>
   <div style="margin-top:10px">${
     data.payments.length === 0
-      ? `<div class="fpb-muted" style="font-size:12px;padding-top:14px">Sem pendências no período</div>`
+      ? `<div class="fpb-muted" style="font-size:12px;padding-top:14px">Nenhuma conta em atraso ou pendente</div>`
       : data.payments
           .map(
             (p, i) =>
-              `<div class="fpb-row" style="height:34px;${i ? "border-top:1px solid rgba(255,255,255,.08)" : ""}"><i style="width:24px;height:24px;border-radius:8px;background:rgba(255,255,255,.1);display:grid;place-items:center;font:600 11px ${SANS};font-style:normal">${esc(p.name.charAt(0).toUpperCase())}</i><span style="flex:1;min-width:0;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(p.name)}</span><span class="fpb-muted fpb-mono" style="font-size:11.5px">${esc(p.date)}</span><span class="fpb-mono" style="width:72px;text-align:right;font-size:13px">${money(p.amount)}</span></div>`,
+              `<div class="fpb-row" style="height:34px;${i ? "border-top:1px solid rgba(255,255,255,.08)" : ""}"><i style="width:24px;height:24px;border-radius:8px;background:rgba(255,255,255,.1);display:grid;place-items:center;font:600 11px ${SANS};font-style:normal">${esc(p.name.charAt(0).toUpperCase())}</i><span style="flex:1;min-width:0;font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(p.name)}</span><span class="fpb-muted fpb-mono" style="font-size:11.5px">${esc(p.date)}</span><span class="fpb-mono" style="width:76px;text-align:right;font-size:13px">${money(p.amount)}</span></div>`,
           )
           .join("") +
         (extraCount > 0
-          ? `<div class="fpb-muted" style="font-size:11px;margin-top:4px">+ ${extraCount} outro(s) no Fluxo de Caixa</div>`
+          ? `<div class="fpb-muted" style="font-size:11px;margin-top:4px">+ ${extraCount} ${extraCount === 1 ? "outro" : "outros"} no Fluxo de caixa</div>`
           : "")
   }</div></div>`;
   }
@@ -835,7 +808,6 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
     clearTimeout(rz);
     rz = window.setTimeout(() => {
       if (!live() || !D.length) return;
-      nwNum.size(pitchFor());
       cancelAnimationFrame(nwFrame);
       nwGrow = 1;
       drawNW();
@@ -850,7 +822,6 @@ function mount(root: HTMLElement, data: FinanceBentoData, currencies: FinanceBen
   // com as fontes prontas, os cartões entram um a um e os números contam
   document.fonts.ready.then(() => {
     if (!live()) return;
-    nwNum.size(pitchFor());
     root.querySelectorAll<HTMLElement>(".fpb-card").forEach((c, i) => (c.style.transitionDelay = i * 60 + "ms"));
     $(".fpb-grid").classList.add("fpb-shown");
     updateAll();
@@ -924,7 +895,7 @@ const FPB_CSS = `
   .fpb .fpb-nw .fpb-legend { order: 3; flex: 1 0 100%; margin-top: 8px; }
   .fpb .fpb-nw-head { flex-wrap: wrap; }
   .fpb .fpb-nw-total { flex-wrap: wrap; }
-  .fpb .fpb-alloc { grid-column: span 12; grid-row: auto; height: 376px; }
+  .fpb .fpb-alloc { grid-column: span 12; grid-row: auto; height: 296px; }
   .fpb .fpb-kpi { grid-column: span 6; }
   .fpb .fpb-crypto, .fpb .fpb-stocks { grid-column: span 12; }
   .fpb .fpb-grid { gap: 12px; }
@@ -953,8 +924,6 @@ const FPB_CSS = `
 .fpb .fpb-mono { font-family: ${MONO}; font-variant-numeric: tabular-nums; }
 /* os textos dos gráficos: a fonte vem daqui, não de atributo, para aceitar as variáveis */
 .fpb svg text { font-family: ${MONO}; }
-.fpb .fpb-alg text { font-family: ${SANS}; }
-.fpb .fpb-dots circle { transition: opacity .26s, transform .26s; transform-box: fill-box; transform-origin: center; }
 .fpb .fpb-rta { transition: transform .4s var(--fpb-ease); }
 .fpb .fpb-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .fpb .fpb-tip { position: absolute; left: 0; top: 0; z-index: 50; min-width: 150px; padding: 9px 11px; border: 1px solid rgba(255,255,255,.12); border-radius: 14px; background: rgba(14,14,16,.92); color: #fff; font-size: 12px; white-space: nowrap; pointer-events: none; -webkit-backdrop-filter: blur(16px); backdrop-filter: blur(16px); box-shadow: 0 12px 30px -10px rgba(0,0,0,.6); opacity: 0; transform: translateY(4px); transition: opacity .15s, transform .15s; }

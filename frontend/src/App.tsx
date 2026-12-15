@@ -9,6 +9,7 @@ import { CashFlowView } from "./components/views/CashFlowView";
 import { TransactionsView } from "./components/views/TransactionsView";
 import { FatorRView } from "./components/views/FatorRView";
 import { CommitmentView } from "./components/views/CommitmentView";
+import { BudgetSection } from "./components/views/BudgetSection";
 import { GoalsView } from "./components/views/GoalsView";
 import { VaultView } from "./components/views/VaultView";
 import { fetchDashboard, flushPendingOutbox, getToken, login, setToken } from "./lib/api";
@@ -32,12 +33,17 @@ export default function App() {
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== "undefined" ? navigator.onLine : true));
   const [pendingCount, setPendingCount] = useState(0);
   const [syncing, setSyncing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   const [quickOpen, setQuickOpen] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"security" | "accounts" | "preferences" | "data">("security");
+
+  const stampNow = () =>
+    new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 
   const refreshPending = useCallback(async () => {
     const items = await getPendingOutbox();
@@ -48,10 +54,16 @@ export default function App() {
     if (!getToken()) return;
     setLoading(true);
     try {
-      const { data } = await fetchDashboard(scope, selectedMonth);
+      const { data, fromCache } = await fetchDashboard(scope, selectedMonth);
       setDashboard(data);
+      if (!fromCache) {
+        setLastSyncedAt(stampNow());
+        setSyncError(null);
+      }
     } catch (err) {
-      setAuthNotice(err instanceof Error ? err.message : "Erro ao carregar painel.");
+      const msg = err instanceof Error ? err.message : "Erro ao carregar painel.";
+      setAuthNotice(msg);
+      setSyncError(msg);
       if (!getToken()) setTokenState(null);
     } finally {
       setLoading(false);
@@ -64,10 +76,14 @@ export default function App() {
       return;
     }
     setSyncing(true);
+    setSyncError(null);
     try {
       await flushPendingOutbox();
       await refreshPending();
       await loadData();
+      setLastSyncedAt(stampNow());
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : "Falha ao sincronizar.");
     } finally {
       setSyncing(false);
     }
@@ -94,6 +110,8 @@ export default function App() {
         setPendingCount(ev.data.pendingCount ?? 0);
       } else if (ev.data?.type === "SYNC_COMPLETE") {
         setPendingCount(ev.data.remainingCount ?? 0);
+        setLastSyncedAt(stampNow());
+        setSyncError(null);
         void loadData();
       }
     };
@@ -111,8 +129,8 @@ export default function App() {
     localStorage.setItem(SCOPE_KEY, nextScope);
     if (nextScope === "PF" && activeTab === "fator-r") {
       setActiveTab("commitment");
-    } else if (nextScope === "PJ_ME" && (activeTab === "commitment" || activeTab === "budgets")) {
-      setActiveTab("fator-r");
+    } else if (nextScope === "PJ_ME" && activeTab === "commitment") {
+      setActiveTab("budgets");
     }
   };
 
@@ -143,6 +161,8 @@ export default function App() {
     setToken(null);
     setTokenState(null);
     setDashboard(null);
+    setLastSyncedAt(null);
+    setSyncError(null);
     setSettingsOpen(false);
   };
 
@@ -243,6 +263,8 @@ export default function App() {
       isOnline={isOnline}
       pendingCount={pendingCount}
       syncing={syncing}
+      lastSyncedAt={lastSyncedAt}
+      syncError={syncError}
       hideValues={hideValues}
       onToggleHideValues={handleToggleHideValues}
       isDemoMode={dashboard.is_demo_mode}
@@ -253,6 +275,10 @@ export default function App() {
         setQuickOpen(true);
       }}
       onOpenImport={() => setImportOpen(true)}
+      onOpenAccounts={() => {
+        setSettingsTab("accounts");
+        setSettingsOpen(true);
+      }}
       onOpenSettings={() => {
         setSettingsTab("security");
         setSettingsOpen(true);
@@ -269,6 +295,16 @@ export default function App() {
           scope={scope}
           hideValues={hideValues}
           onNavigate={setActiveTab}
+          onRefresh={() => void loadData()}
+          onOpenAccounts={() => {
+            setSettingsTab("accounts");
+            setSettingsOpen(true);
+          }}
+          onOpenImport={() => setImportOpen(true)}
+          onOpenNewExpense={() => {
+            setEditingTx(null);
+            setQuickOpen(true);
+          }}
         />
       )}
       {activeTab === "cashflow" && (
@@ -293,6 +329,8 @@ export default function App() {
           scope={scope}
           month={selectedMonth}
           transactions={dashboard.transactions}
+          accounts={dashboard.all_accounts || dashboard.accounts}
+          folders={dashboard.vault_folders || []}
           hideValues={hideValues}
           onEditTransaction={openEditModal}
           onOpenImport={() => setImportOpen(true)}
@@ -301,7 +339,31 @@ export default function App() {
         />
       )}
       {activeTab === "fator-r" && scope === "PJ_ME" && (
-        <FatorRView analysis={dashboard.fator_r} budgets={dashboard.budgets} onRefresh={() => void loadData()} />
+        <FatorRView
+          analysis={dashboard.fator_r}
+          onOpenBudgets={() => setActiveTab("budgets")}
+          onRefresh={() => void loadData()}
+        />
+      )}
+      {activeTab === "budgets" && scope === "PJ_ME" && (
+        <div className="space-y-4">
+          <div className="aureo-card p-5 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
+                Orçamento Empresarial · {dashboard.user.company_name}
+              </span>
+              <h2 className="mt-1 text-lg font-semibold text-white">Tetos Operacionais & Despesas PJ/ME</h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab("fator-r")}
+              className="rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-3 py-2 text-xs font-semibold text-indigo-200 hover:bg-indigo-500/25 cursor-pointer"
+            >
+              Ir para Fiscal (ME & Fator R) →
+            </button>
+          </div>
+          <BudgetSection budgets={dashboard.budgets} scope="PJ_ME" onRefresh={() => void loadData()} />
+        </div>
       )}
       {(activeTab === "commitment" || activeTab === "budgets") && scope === "PF" && (
         <CommitmentView

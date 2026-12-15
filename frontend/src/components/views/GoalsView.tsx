@@ -24,7 +24,7 @@ import {
   updateGoal,
   updateProfileSettings,
 } from "../../lib/api";
-import { formatBRL, formatBRLCompact, formatPct, maskMoney } from "../../lib/format";
+import { formatBRL, formatBRLCompact, formatDecimalBR, formatPct, maskMoney } from "../../lib/format";
 import { compressImageFileToDataUrl } from "../../lib/imageUtils";
 import type {
   Account,
@@ -375,7 +375,7 @@ export function GoalsView({
 
             <div className="flex flex-wrap items-baseline gap-3">
               <h2 className="text-2xl sm:text-3xl font-light text-white aureo-mono">
-                {emergencyFund.months_covered} <span className="text-base text-zinc-300">meses cobertos</span>
+                {formatDecimalBR(emergencyFund.months_covered, 1)} <span className="text-base text-zinc-300">meses cobertos</span>
               </h2>
               <span className="rounded-full bg-white/10 px-2.5 py-1 text-xs font-medium text-zinc-200 aureo-mono">
                 Alvo ativo: {maskMoney(formatBRLCompact(emergencyFund.effective_target), hideValues)}

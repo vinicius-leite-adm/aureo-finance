@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, Bot, Check, CreditCard, Paperclip, Sparkles, WifiOff, X } from "lucide-react";
 import { categorizeWithAI, createTransaction, updateTransaction, uploadVaultDoc } from "../../lib/api";
-import { formatBRL, formatMonthLabel } from "../../lib/format";
+import { formatBRL, formatMonthLabel, parseBRLInput } from "../../lib/format";
 import type { AiCategorizationResult, CreditCardItem, FinanceScope, Transaction } from "../../types/finance";
 
 interface QuickExpenseModalProps {
@@ -89,7 +89,9 @@ export function QuickExpenseModal({
   const [dueDate, setDueDate] = useState(todayStr);
   const [applyToSeries, setApplyToSeries] = useState(false);
   const [attachFile, setAttachFile] = useState<File | null>(null);
+  const [confirmFuturePaid, setConfirmFuturePaid] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
@@ -98,11 +100,13 @@ export function QuickExpenseModal({
     setRawText("");
     setApplyToSeries(false);
     setAttachFile(null);
+    setConfirmFuturePaid(false);
+    submittingRef.current = false;
 
     if (editingTx) {
       setMode("manual");
       setDescription(editingTx.description);
-      setAmount(String(editingTx.amount));
+      setAmount(String(editingTx.amount).replace(".", ","));
       setTxType(editingTx.tx_type === "income" ? "income" : "expense");
       setCostCenter(editingTx.cost_center);
       setCategory(editingTx.category);
@@ -145,7 +149,7 @@ export function QuickExpenseModal({
   if (!open) return null;
 
   const categories = costCenter === "PJ_ME" ? CATEGORIES_PJ : CATEGORIES_PF;
-  const numericAmount = Number(String(amount).replace(",", ".")) || 0;
+  const numericAmount = parseBRLInput(amount);
   const td = todayStr();
   const futurePaidWarning = status === "paid" && (dueDate || occurredOn) > td && !creditCardId;
   const cardCyclePreview = selectedCard
@@ -170,7 +174,7 @@ export function QuickExpenseModal({
       const result = await categorizeWithAI(rawText.trim());
       setAiPreview(result);
       setDescription(result.description);
-      setAmount(String(result.amount));
+      setAmount(String(result.amount).replace(".", ","));
       setTxType(result.tx_type);
       setCostCenter(result.cost_center);
       setCategory(result.category);
@@ -189,10 +193,16 @@ export function QuickExpenseModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || saving) return;
     if (!description.trim() || !(numericAmount > 0)) {
-      setError("Informe uma descrição e um valor válido.");
+      setError("Informe uma descrição e um valor válido maior que zero.");
       return;
     }
+    if (futurePaidWarning && !confirmFuturePaid) {
+      setError("Data futura marcada como liquidada. Mude para Pendente ou marque a confirmação abaixo.");
+      return;
+    }
+    submittingRef.current = true;
     setSaving(true);
     setError("");
     try {
@@ -268,6 +278,7 @@ export function QuickExpenseModal({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao salvar lançamento.");
     } finally {
+      submittingRef.current = false;
       setSaving(false);
     }
   };
@@ -391,12 +402,15 @@ export function QuickExpenseModal({
                 {installmentTotal > 1 && !isEditing ? "Valor Total (R$)" : "Valor (R$)"}
               </label>
               <input
-                type="number"
-                step="0.01"
-                min="0.01"
+                type="text"
+                inputMode="decimal"
                 required
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
+                onBlur={() => {
+                  const v = parseBRLInput(amount);
+                  if (v > 0) setAmount(v.toFixed(2).replace(".", ","));
+                }}
                 placeholder="0,00"
                 className="aureo-mono w-full rounded-xl border border-white/12 bg-white/[0.04] px-3 py-2 text-sm text-white"
               />
@@ -529,18 +543,32 @@ export function QuickExpenseModal({
           )}
 
           {futurePaidWarning && (
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-              <span className="flex items-center gap-1.5">
-                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                Data futura marcada como já liquidada.
-              </span>
-              <button
-                type="button"
-                onClick={() => setStatus("pending")}
-                className="shrink-0 font-semibold underline cursor-pointer"
-              >
-                Mudar para Pendente
-              </button>
+            <div className="space-y-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-2.5 text-xs text-amber-200">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5">
+                  <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  Data futura marcada como já liquidada.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatus("pending");
+                    setConfirmFuturePaid(false);
+                  }}
+                  className="shrink-0 font-semibold underline cursor-pointer"
+                >
+                  Mudar para Pendente
+                </button>
+              </div>
+              <label className="flex items-center gap-2 text-[11px] text-amber-100 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={confirmFuturePaid}
+                  onChange={(e) => setConfirmFuturePaid(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded border-amber-300 accent-amber-400"
+                />
+                <span>Confirmar lançamento antecipado como já pago/recebido</span>
+              </label>
             </div>
           )}
 

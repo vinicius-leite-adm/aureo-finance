@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowLeftRight,
   Building2,
   ChevronLeft,
@@ -18,6 +19,7 @@ import {
   Settings,
   Target,
   User,
+  Wallet,
   Wifi,
   WifiOff,
   X,
@@ -36,6 +38,8 @@ interface AppShellProps {
   isOnline: boolean;
   pendingCount: number;
   syncing: boolean;
+  lastSyncedAt?: string | null;
+  syncError?: string | null;
   hideValues: boolean;
   onToggleHideValues: () => void;
   isDemoMode?: boolean;
@@ -44,6 +48,7 @@ interface AppShellProps {
   onOpenQuickExpense: () => void;
   onOpenImport: () => void;
   onOpenSettings: () => void;
+  onOpenAccounts?: () => void;
   onOpenDemoCleanup?: () => void;
   onLogout: () => void;
   children: React.ReactNode;
@@ -75,6 +80,8 @@ export function AppShell({
   isOnline,
   pendingCount,
   syncing,
+  lastSyncedAt,
+  syncError,
   hideValues,
   onToggleHideValues,
   isDemoMode,
@@ -83,12 +90,15 @@ export function AppShell({
   onOpenQuickExpense,
   onOpenImport,
   onOpenSettings,
+  onOpenAccounts,
   onOpenDemoCleanup,
   onLogout,
   children,
 }: AppShellProps) {
   const isPj = scope === "PJ_ME";
   const [moreOpen, setMoreOpen] = useState(false);
+  const currentMonth = new Date().toISOString().slice(0, 7);
+  const isCurrentMonth = month === currentMonth;
 
   const navItems: {
     id: AppTab;
@@ -96,17 +106,18 @@ export function AppShell({
     shortLabel: string;
     icon: React.ComponentType<{ className?: string }>;
   }[] = [
-    { id: "overview", label: "Visão Geral", shortLabel: "Visão", icon: LayoutGrid },
-    { id: "cashflow", label: "Fluxo de Caixa", shortLabel: "Caixa", icon: ArrowLeftRight },
+    { id: "overview", label: "Início", shortLabel: "Início", icon: LayoutGrid },
+    { id: "cashflow", label: "Fluxo de caixa", shortLabel: "Caixa", icon: ArrowLeftRight },
     { id: "transactions", label: "Lançamentos", shortLabel: "Extrato", icon: ListOrdered },
     isPj
-      ? { id: "fator-r", label: "ME & Fator R", shortLabel: "Fator R", icon: Building2 }
+      ? { id: "budgets", label: "Orçamento", shortLabel: "Orçam.", icon: Activity }
       : { id: "commitment", label: "Orçamento", shortLabel: "Orçam.", icon: Activity },
-    { id: "goals", label: "Metas & Reserva", shortLabel: "Metas", icon: Target },
-    { id: "vault", label: isPj ? "Cofre ME" : "Cofre PF", shortLabel: "Cofre", icon: FolderLock },
+    ...(isPj ? [{ id: "fator-r" as AppTab, label: "Fiscal (ME)", shortLabel: "Fiscal", icon: Building2 }] : []),
+    { id: "goals", label: "Metas", shortLabel: "Metas", icon: Target },
+    { id: "vault", label: "Documentos", shortLabel: "Docs.", icon: FolderLock },
   ];
 
-  // Dock mobile de 5 botões confortáveis (>=44px): Visão, Caixa, Extrato, Cofre e Mais
+  // Dock mobile de 5 botões confortáveis (>=44px): Início, Caixa, Extrato, Docs. e Mais
   const mobileDockTabs: AppTab[] = ["overview", "cashflow", "transactions", "vault"];
   const mobilePrimaryItems = mobileDockTabs
     .map((id) => navItems.find((item) => item.id === id))
@@ -118,7 +129,7 @@ export function AppShell({
     <div className="min-h-screen bg-black text-zinc-100 pb-24 md:pb-10">
       {/* Top Bar de Vidro Fosco */}
       <header className="sticky top-0 z-40 border-b border-white/10 bg-black/85 backdrop-blur-xl">
-        <div className="mx-auto flex max-w-[1400px] items-center justify-between gap-2 px-3 py-2.5 sm:px-4 md:px-6 md:py-3">
+        <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2 px-3 py-2.5 sm:px-4 md:px-6 md:py-3">
           {/* Esquerda: Marca + Seletor PF/PJ + Mês */}
           <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
             <div className="hidden sm:flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-zinc-950 shadow-inner">
@@ -158,7 +169,7 @@ export function AppShell({
             </div>
 
             {/* Seletor Global de Competência */}
-            <div className="hidden md:flex items-center rounded-xl border border-white/12 bg-white/[0.04] px-1 py-0.5">
+            <div className="hidden md:flex items-center gap-1 rounded-xl border border-white/12 bg-white/[0.04] px-1 py-0.5">
               <button
                 type="button"
                 onClick={() => onMonthChange(shiftMonth(month, -1))}
@@ -167,7 +178,7 @@ export function AppShell({
               >
                 <ChevronLeft className="h-3.5 w-3.5" />
               </button>
-              <span className="aureo-mono px-1.5 text-[11px] font-medium text-zinc-200 min-w-[68px] text-center">
+              <span className="aureo-mono px-1 text-[11px] font-medium text-zinc-200 min-w-[66px] text-center">
                 {formatMonthLabel(month)}
               </span>
               <button
@@ -178,27 +189,36 @@ export function AppShell({
               >
                 <ChevronRight className="h-3.5 w-3.5" />
               </button>
+              {!isCurrentMonth && (
+                <button
+                  type="button"
+                  onClick={() => onMonthChange(currentMonth)}
+                  className="rounded-lg bg-white/10 px-2 py-1 text-[10px] font-semibold text-[#E8FF1F] hover:bg-white/20 cursor-pointer"
+                >
+                  Hoje
+                </button>
+              )}
             </div>
           </div>
 
           {/* Navegação Desktop Pill */}
           <nav
             aria-label="Navegação principal"
-            className="hidden lg:flex items-center gap-1 rounded-2xl border border-white/12 bg-white/[0.04] p-1"
+            className="hidden lg:flex items-center gap-0.5 rounded-2xl border border-white/12 bg-white/[0.04] p-1"
           >
             {navItems.map((item) => {
               const Icon = item.icon;
-              const active = activeTab === item.id || (item.id === "commitment" && activeTab === "budgets");
+              const active = activeTab === item.id || (!isPj && item.id === "commitment" && activeTab === "budgets");
               return (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => onTabChange(item.id)}
-                  className={`relative flex items-center gap-1.5 rounded-xl px-2.5 xl:px-3 py-1.5 text-xs font-medium transition-all cursor-pointer ${
+                  className={`relative flex items-center gap-1.5 rounded-xl px-2 xl:px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
                     active ? "bg-white text-zinc-950 shadow-sm" : "text-zinc-400 hover:text-white hover:bg-white/[0.06]"
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
                   <span>{item.label}</span>
                   {item.id === "transactions" && pendingReviewCount > 0 && (
                     <span className="ml-0.5 rounded-full bg-amber-400 px-1.5 text-[9px] font-bold text-black">
@@ -236,22 +256,48 @@ export function AppShell({
             <button
               type="button"
               onClick={onSyncNow}
-              title={isOnline ? "Status da sincronização com PostgreSQL" : "Offline — salvando no IndexedDB"}
+              title={
+                syncing
+                  ? "Salvando e sincronizando..."
+                  : !isOnline
+                    ? "Sem conexão — alterações salvas no IndexedDB"
+                    : syncError
+                      ? `Falha ao salvar: ${syncError}. Clique para tentar novamente.`
+                      : lastSyncedAt
+                        ? `Sincronizado às ${lastSyncedAt}`
+                        : "Status da sincronização com PostgreSQL"
+              }
+              aria-label="Sincronizar dados"
               className={`flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors cursor-pointer ${
-                !isOnline
-                  ? "border-amber-400/40 bg-amber-400/10 text-amber-200"
-                  : pendingCount > 0
-                    ? "border-[#E8FF1F]/40 bg-[#E8FF1F]/10 text-[#E8FF1F]"
-                    : "border-white/12 bg-white/[0.05] text-zinc-300 hover:bg-white/[0.09]"
+                syncError
+                  ? "border-rose-400/40 bg-rose-500/15 text-rose-200"
+                  : !isOnline
+                    ? "border-amber-400/40 bg-amber-400/10 text-amber-200"
+                    : pendingCount > 0
+                      ? "border-[#E8FF1F]/40 bg-[#E8FF1F]/10 text-[#E8FF1F]"
+                      : "border-white/12 bg-white/[0.05] text-zinc-300 hover:bg-white/[0.09]"
               }`}
             >
               {syncing ? (
                 <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : syncError ? (
+                <AlertTriangle className="h-3.5 w-3.5 text-rose-300" />
               ) : isOnline ? (
                 <Wifi className="h-3.5 w-3.5 text-emerald-400" />
               ) : (
                 <WifiOff className="h-3.5 w-3.5 text-amber-300" />
               )}
+              <span className="hidden xl:inline text-[11px]">
+                {syncing
+                  ? "Salvando"
+                  : syncError
+                    ? "Falha ao salvar"
+                    : !isOnline
+                      ? "Sem conexão"
+                      : lastSyncedAt
+                        ? `Sincronizado às ${lastSyncedAt}`
+                        : "Sincronizado"}
+              </span>
               {pendingCount > 0 && <span className="aureo-mono text-[11px]">{pendingCount}</span>}
             </button>
 
@@ -293,7 +339,7 @@ export function AppShell({
           <div className="hidden md:flex items-center gap-1 overflow-x-auto no-scrollbar">
             {navItems.map((item) => {
               const Icon = item.icon;
-              const active = activeTab === item.id;
+              const active = activeTab === item.id || (!isPj && item.id === "commitment" && activeTab === "budgets");
               return (
                 <button
                   key={item.id}
@@ -310,11 +356,11 @@ export function AppShell({
             })}
           </div>
 
-          <div className="flex md:hidden w-full items-center justify-between text-xs">
+          <div className="flex md:hidden w-full items-center justify-between text-xs gap-2">
             <span className="text-[11px] text-zinc-400 truncate">
               {isPj ? user.company_name : `PF · ${user.name}`}
             </span>
-            <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-1">
+            <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-1 shrink-0">
               <button
                 type="button"
                 onClick={() => onMonthChange(shiftMonth(month, -1))}
@@ -332,6 +378,15 @@ export function AppShell({
               >
                 <ChevronRight className="h-3.5 w-3.5" />
               </button>
+              {!isCurrentMonth && (
+                <button
+                  type="button"
+                  onClick={() => onMonthChange(currentMonth)}
+                  className="rounded-md bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-[#E8FF1F]"
+                >
+                  Hoje
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -355,7 +410,7 @@ export function AppShell({
         </div>
       )}
 
-      <main className="mx-auto max-w-[1400px] px-3 pt-4 md:px-6 md:pt-6">{children}</main>
+      <main className="mx-auto max-w-[1440px] px-3 pt-4 md:px-6 md:pt-6">{children}</main>
 
       {/* Bottom Sheet "Mais" em Mobile */}
       {moreOpen && (
@@ -394,14 +449,42 @@ export function AppShell({
               <button
                 type="button"
                 onClick={() => {
-                  onTabChange(isPj ? "fator-r" : "commitment");
+                  onTabChange(isPj ? "budgets" : "commitment");
                   setMoreOpen(false);
                 }}
                 className="flex min-h-[48px] items-center gap-2.5 rounded-2xl border border-white/12 bg-white/[0.05] px-3.5 py-2.5 text-left text-xs font-medium text-white"
               >
-                {isPj ? <Building2 className="h-4 w-4 text-indigo-300" /> : <Activity className="h-4 w-4 text-emerald-300" />}
-                <span>{isPj ? "ME & Fator R" : "Orçamento & Renda"}</span>
+                <Activity className="h-4 w-4 text-emerald-300" />
+                <span>Orçamento</span>
               </button>
+
+              {isPj && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onTabChange("fator-r");
+                    setMoreOpen(false);
+                  }}
+                  className="flex min-h-[48px] items-center gap-2.5 rounded-2xl border border-white/12 bg-white/[0.05] px-3.5 py-2.5 text-left text-xs font-medium text-white"
+                >
+                  <Building2 className="h-4 w-4 text-indigo-300" />
+                  <span>Fiscal (ME & Fator R)</span>
+                </button>
+              )}
+
+              {onOpenAccounts && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onOpenAccounts();
+                  }}
+                  className="flex min-h-[48px] items-center gap-2.5 rounded-2xl border border-white/12 bg-white/[0.05] px-3.5 py-2.5 text-left text-xs font-medium text-white"
+                >
+                  <Wallet className="h-4 w-4 text-[#E8FF1F]" />
+                  <span>Gerenciar Contas</span>
+                </button>
+              )}
 
               <button
                 type="button"

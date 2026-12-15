@@ -124,3 +124,49 @@ export function formatFileSize(bytes?: number | null): string {
 export function maskMoney(formatted: string, hideValues: boolean): string {
   return hideValues ? "R$ •••••" : formatted;
 }
+
+export function formatDecimalBR(value: number, decimals = 1): string {
+  const num = Number.isFinite(value) ? value : 0;
+  return num.toLocaleString("pt-BR", {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+}
+
+export function pluralize(count: number, singular: string, plural: string): string {
+  return `${count} ${Math.abs(count) === 1 ? singular : plural}`;
+}
+
+export function parseBRLInput(raw: string): number {
+  const cleaned = String(raw || "")
+    .trim()
+    .replace(/R\$/gi, "")
+    .replace(/\s+/g, "")
+    .replace(/[^0-9.,-]/g, "");
+  if (!cleaned) return 0;
+  const lastComma = cleaned.lastIndexOf(",");
+  const lastDot = cleaned.lastIndexOf(".");
+  let normalized = cleaned;
+  if (lastComma > -1 && lastDot > -1) {
+    normalized =
+      lastComma > lastDot
+        ? cleaned.replace(/\./g, "").replace(",", ".")
+        : cleaned.replace(/,/g, "");
+  } else if (lastComma > -1) {
+    const parts = cleaned.split(",");
+    if (parts.length === 2 && parts[1].length <= 2) {
+      normalized = parts[0].replace(/,/g, "") + "." + parts[1];
+    } else if (parts[parts.length - 1].length === 3) {
+      normalized = cleaned.replace(/,/g, "");
+    } else {
+      normalized = cleaned.replace(",", ".");
+    }
+  } else if (lastDot > -1) {
+    const parts = cleaned.split(".");
+    if (parts.length > 2) {
+      normalized = cleaned.replace(/\./g, "");
+    }
+  }
+  const num = Number(normalized);
+  return Number.isFinite(num) && num > 0 ? Math.round(num * 100) / 100 : 0;
+}

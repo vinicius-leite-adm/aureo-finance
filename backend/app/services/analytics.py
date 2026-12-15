@@ -635,6 +635,7 @@ def calc_cashflow_live(
     next_action = (
         {
             "id": next_pending["id"],
+            "tx_type": next_pending.get("tx_type", "expense"),
             "title": "Conta em atraso" if next_pending["effective_status"] == "overdue" else "Próximo vencimento",
             "detail": f"{next_pending['description']} · venc. {next_pending['due_date'][8:10]}/{next_pending['due_date'][5:7]}",
             "severity": "danger" if next_pending["effective_status"] == "overdue" else "warning",

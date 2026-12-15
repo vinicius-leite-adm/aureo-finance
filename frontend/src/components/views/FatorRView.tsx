@@ -3,16 +3,15 @@ import { AlertTriangle, CheckCircle2, Edit3, Info, Save, SlidersHorizontal, Spar
 import { upsertMeRecord } from "../../lib/api";
 import { simulateFatorRLocal } from "../../lib/fatorR";
 import { formatBRL, formatPct } from "../../lib/format";
-import type { BudgetsAnalysis, FatorRAnalysis, MeMonthlyRecord } from "../../types/finance";
-import { BudgetSection } from "./BudgetSection";
+import type { FatorRAnalysis, MeMonthlyRecord } from "../../types/finance";
 
 interface FatorRViewProps {
   analysis: FatorRAnalysis;
-  budgets: BudgetsAnalysis;
   onRefresh: () => void;
+  onOpenBudgets?: () => void;
 }
 
-export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
+export function FatorRView({ analysis, onRefresh, onOpenBudgets }: FatorRViewProps) {
   const [simProLabore, setSimProLabore] = useState<number>(analysis.current_month_pro_labore);
   const [simRevenue, setSimRevenue] = useState<number>(analysis.current_month_revenue);
   const [saving, setSaving] = useState(false);
@@ -327,7 +326,21 @@ export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
         </span>
       </div>
 
-      <BudgetSection budgets={budgets} scope="PJ_ME" onRefresh={onRefresh} />
+      {/* Separação clara Fiscal vs Orçamento PJ */}
+      {onOpenBudgets && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-indigo-400/20 bg-indigo-500/[0.05] px-4 py-3 text-xs">
+          <span className="text-zinc-300">
+            Os tetos de categorias empresariais (Software, Contabilidade, Marketing) ficam na aba exclusiva de Orçamento PJ.
+          </span>
+          <button
+            type="button"
+            onClick={onOpenBudgets}
+            className="rounded-xl border border-indigo-400/35 bg-indigo-500/15 px-3 py-1.5 font-semibold text-indigo-200 hover:bg-indigo-500/25 cursor-pointer"
+          >
+            Abrir Orçamento PJ →
+          </button>
+        </div>
+      )}
 
       {/* Tabela dos Últimos 12 Meses Editável */}
       <div className="aureo-card p-5 sm:p-6 space-y-4">
