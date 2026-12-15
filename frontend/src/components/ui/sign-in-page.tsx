@@ -41,6 +41,9 @@ export type SignInPageProps = {
   onGoogleSignIn?: () => void
   onResetPassword?: () => void
   onCreateAccount?: () => void
+  showGoogleButton?: boolean
+  showSignUp?: boolean
+  showResetPassword?: boolean
   /** "system" segue o sistema (o padrão); "dark" e "light" prendem um tema. */
   theme?: "system" | "dark" | "light"
   className?: string
@@ -123,6 +126,9 @@ export function SignInPage({
   onGoogleSignIn,
   onResetPassword,
   onCreateAccount,
+  showGoogleButton = true,
+  showSignUp = true,
+  showResetPassword = true,
   theme = "system",
   className,
 }: SignInPageProps) {
@@ -191,16 +197,18 @@ export function SignInPage({
                   <input type="checkbox" name="rememberMe" className="sip-check__box" />
                   <span>Manter conectado</span>
                 </label>
-                <a
-                  href="#"
-                  className="sip-link"
-                  onClick={e => {
-                    e.preventDefault()
-                    onResetPassword?.()
-                  }}
-                >
-                  Esqueci a senha
-                </a>
+                {showResetPassword && (
+                  <a
+                    href="#"
+                    className="sip-link"
+                    onClick={e => {
+                      e.preventDefault()
+                      onResetPassword?.()
+                    }}
+                  >
+                    Esqueci a senha
+                  </a>
+                )}
               </div>
 
               <button type="submit" className="sip-submit sip-in" style={step(6)}>
@@ -208,29 +216,35 @@ export function SignInPage({
               </button>
             </form>
 
-            <div className="sip-divider sip-in" style={step(7)}>
-              <span className="sip-divider__line" />
-              <span className="sip-divider__text">Ou continue com</span>
-            </div>
+            {showGoogleButton && (
+              <>
+                <div className="sip-divider sip-in" style={step(7)}>
+                  <span className="sip-divider__line" />
+                  <span className="sip-divider__text">Ou continue com</span>
+                </div>
 
-            <button type="button" className="sip-google-btn sip-in" style={step(8)} onClick={onGoogleSignIn}>
-              <GoogleIcon />
-              Continuar com Google
-            </button>
+                <button type="button" className="sip-google-btn sip-in" style={step(8)} onClick={onGoogleSignIn}>
+                  <GoogleIcon />
+                  Continuar com Google
+                </button>
+              </>
+            )}
 
-            <p className="sip-signup sip-in" style={step(9)}>
-              Novo por aqui?{" "}
-              <a
-                href="#"
-                className="sip-link"
-                onClick={e => {
-                  e.preventDefault()
-                  onCreateAccount?.()
-                }}
-              >
-                Criar conta
-              </a>
-            </p>
+            {showSignUp && (
+              <p className="sip-signup sip-in" style={step(9)}>
+                Novo por aqui?{" "}
+                <a
+                  href="#"
+                  className="sip-link"
+                  onClick={e => {
+                    e.preventDefault()
+                    onCreateAccount?.()
+                  }}
+                >
+                  Criar conta
+                </a>
+              </p>
+            )}
           </div>
         </section>
 

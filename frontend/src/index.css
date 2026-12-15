@@ -15,12 +15,14 @@
     color: #fafafa;
     font-family: var(--font-geist-sans);
     -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
+    overscroll-behavior-x: none;
   }
 }
 
 .aureo-card {
   position: relative;
-  border-radius: 28px;
+  border-radius: 24px;
   background: rgba(255, 255, 255, 0.045);
   border: 1px solid rgba(255, 255, 255, 0.11);
   backdrop-filter: blur(22px);
@@ -28,17 +30,37 @@
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
 }
 
+@media (min-width: 640px) {
+  .aureo-card {
+    border-radius: 28px;
+  }
+}
+
 .aureo-card-solid {
   position: relative;
-  border-radius: 28px;
+  border-radius: 24px;
   background: #0c0c0f;
   border: 1px solid rgba(255, 255, 255, 0.1);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
 }
 
+@media (min-width: 640px) {
+  .aureo-card-solid {
+    border-radius: 28px;
+  }
+}
+
 .aureo-mono {
   font-family: var(--font-geist-mono);
   font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 ::-webkit-scrollbar {

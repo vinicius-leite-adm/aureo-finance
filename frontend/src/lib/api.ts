@@ -1,14 +1,20 @@
 import type {
+  Account,
   AiCategorizationResult,
+  CategoryBudgetItem,
+  CreditCardItem,
   DashboardPayload,
   FatorRAnalysis,
+  FinanceScope,
   GoalItem,
   MeMonthlyRecord,
   ProjectionAnalysis,
   Transaction,
+  UserProfile,
   VaultDocument,
 } from "../types/finance";
 import {
+  clearDashboardSnapshots,
   enqueueMutation,
   getPendingOutbox,
   loadDashboardSnapshot,
@@ -47,7 +53,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set("Authorization", `Bearer ${token}`);
   }
   const resp = await fetch(path, { ...init, headers });
-  if (resp.status === 401) {
+  if (resp.status === 401 && !path.startsWith("/api/auth/login") && !path.startsWith("/api/auth/credentials")) {
     setToken(null);
     throw new Error("Sessão expirada. Entre novamente.");
   }
@@ -59,7 +65,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export async function login(email: string, password: string, rememberMe = false) {
-  const res = await apiFetch<{ access_token: string; user: DashboardPayload["user"] }>("/api/auth/login", {
+  const res = await apiFetch<{ access_token: string; user: UserProfile }>("/api/auth/login", {
     method: "POST",
     body: JSON.stringify({ email, password, remember_me: rememberMe }),
   });
@@ -67,35 +73,59 @@ export async function login(email: string, password: string, rememberMe = false)
   return res;
 }
 
-export async function loginDemo() {
-  const res = await apiFetch<{ access_token: string; user: DashboardPayload["user"] }>("/api/auth/demo", {
-    method: "POST",
-  });
-  setToken(res.access_token);
-  return res;
-}
-
-export async function registerAccount(payload: {
-  email: string;
-  password: string;
-  name: string;
+export async function updateCredentials(payload: {
+  current_password: string;
+  new_email?: string;
+  new_password?: string;
+  name?: string;
   company_name?: string;
+  cnpj?: string;
 }) {
-  const res = await apiFetch<{ access_token: string; user: DashboardPayload["user"] }>("/api/auth/register", {
-    method: "POST",
+  const res = await apiFetch<{ access_token: string; user: UserProfile }>("/api/auth/credentials", {
+    method: "PUT",
     body: JSON.stringify(payload),
   });
   setToken(res.access_token);
+  await clearDashboardSnapshots();
   return res;
 }
 
-export async function fetchDashboard(): Promise<{ data: DashboardPayload; fromCache: boolean }> {
+export async function updateProfileSettings(payload: Partial<{
+  name: string;
+  company_name: string;
+  cnpj: string;
+  monthly_income_target: number;
+  pj_monthly_revenue_target: number;
+  emergency_months_pf: number;
+  emergency_months_pj: number;
+}>) {
+  return apiFetch<{ user: UserProfile }>("/api/profile/settings", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function resetSampleData(confirmText: string) {
+  const res = await apiFetch<{ ok: boolean }>("/api/profile/reset-sample-data", {
+    method: "POST",
+    body: JSON.stringify({ confirm_text: confirmText }),
+  });
+  await clearDashboardSnapshots();
+  return res;
+}
+
+export async function fetchDashboard(
+  scope: FinanceScope,
+  month?: string,
+): Promise<{ data: DashboardPayload; fromCache: boolean }> {
+  const qs = new URLSearchParams({ scope });
+  if (month) qs.set("month", month);
   try {
-    const data = await apiFetch<DashboardPayload>("/api/dashboard");
-    await saveDashboardSnapshot(data);
+    const data = await apiFetch<DashboardPayload>(`/api/dashboard?${qs.toString()}`);
+    await saveDashboardSnapshot(data, scope);
     return { data, fromCache: false };
   } catch (err) {
-    const cached = await loadDashboardSnapshot();
+    const cached = await loadDashboardSnapshot(scope);
     if (cached) {
       return { data: cached, fromCache: true };
     }
@@ -206,7 +236,9 @@ export async function upsertMeRecord(month: string, record: Omit<MeMonthlyRecord
   );
 }
 
-export async function createTransaction(tx: Omit<Transaction, "id">) {
+export async function createTransaction(
+  tx: Omit<Transaction, "id"> & { installment_total?: number },
+) {
   return mutateWithOfflineQueue<{ transaction: Transaction }>(
     "POST",
     "/api/transactions",
@@ -215,8 +247,91 @@ export async function createTransaction(tx: Omit<Transaction, "id">) {
   );
 }
 
+export async function updateTransaction(id: string, patch: Partial<Transaction>) {
+  return apiFetch<{ transaction: Transaction }>(`/api/transactions/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
 export async function deleteTransaction(id: string) {
   return mutateWithOfflineQueue("DELETE", `/api/transactions/${id}`, "transaction", { id });
+}
+
+export async function transferPjToPf(payload: {
+  amount: number;
+  transfer_type: "pro_labore" | "distribuicao_lucros";
+  occurred_on?: string;
+  notes?: string;
+}) {
+  return apiFetch<{ ok: boolean; pj_transaction: Transaction; pf_transaction: Transaction }>(
+    "/api/transactions/transfer-pj-to-pf",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function generateRecurring(scope: FinanceScope, targetMonth: string) {
+  return apiFetch<{ created_count: number; items: Transaction[] }>("/api/transactions/generate-recurring", {
+    method: "POST",
+    body: JSON.stringify({ scope, target_month: targetMonth }),
+  });
+}
+
+export async function listAccounts() {
+  return apiFetch<{ items: Account[] }>("/api/accounts");
+}
+
+export async function createAccount(payload: Omit<Account, "id">) {
+  return apiFetch<{ account: Account }>("/api/accounts", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateAccount(id: string, patch: Partial<Account>) {
+  return apiFetch<{ account: Account }>(`/api/accounts/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteAccount(id: string) {
+  return apiFetch<{ deleted: boolean }>(`/api/accounts/${id}`, { method: "DELETE" });
+}
+
+export async function createCreditCard(payload: Omit<CreditCardItem, "id">) {
+  return apiFetch<{ card: CreditCardItem }>("/api/credit-cards", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteCreditCard(id: string) {
+  return apiFetch<{ deleted: boolean }>(`/api/credit-cards/${id}`, { method: "DELETE" });
+}
+
+export async function payCardStatement(cardId: string, month: string) {
+  return apiFetch<{ paid_count: number; paid_amount: number; month: string }>(
+    `/api/credit-cards/${cardId}/pay-statement`,
+    {
+      method: "POST",
+      body: JSON.stringify({ month }),
+    },
+  );
+}
+
+export async function upsertBudget(payload: { scope: FinanceScope; category: string; monthly_limit: number }) {
+  return apiFetch<{ budget: CategoryBudgetItem }>("/api/budgets", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteBudget(budgetId: string) {
+  return apiFetch<{ deleted: boolean }>(`/api/budgets/${budgetId}`, { method: "DELETE" });
 }
 
 export async function createGoal(goal: Omit<GoalItem, "id">) {
@@ -232,17 +347,23 @@ export async function updateGoal(id: string, patch: Partial<GoalItem>) {
   return mutateWithOfflineQueue<{ goal: GoalItem }>("PATCH", `/api/goals/${id}`, "goal", { id, ...patch });
 }
 
+export async function deleteGoal(id: string) {
+  return apiFetch<{ deleted: boolean }>(`/api/goals/${id}`, { method: "DELETE" });
+}
+
 export async function fetchProjection(params: {
   months?: number;
   expense_reduction_pct?: number;
   extra_contribution?: number;
   annual_yield_rate?: number;
+  scope?: FinanceScope;
 }) {
   const qs = new URLSearchParams();
   if (params.months) qs.set("months", String(params.months));
   if (params.expense_reduction_pct !== undefined) qs.set("expense_reduction_pct", String(params.expense_reduction_pct));
   if (params.extra_contribution !== undefined) qs.set("extra_contribution", String(params.extra_contribution));
   if (params.annual_yield_rate !== undefined) qs.set("annual_yield_rate", String(params.annual_yield_rate));
+  if (params.scope) qs.set("scope", params.scope);
   return apiFetch<ProjectionAnalysis>(`/api/analytics/projection?${qs.toString()}`);
 }
 
@@ -255,9 +376,16 @@ export async function createVaultDoc(doc: Omit<VaultDocument, "id">) {
   );
 }
 
+export async function deleteVaultDoc(id: string) {
+  return apiFetch<{ deleted: boolean }>(`/api/vault/documents/${id}`, { method: "DELETE" });
+}
+
 export async function simulateWhatsAppWebhook(rawText: string) {
-  return apiFetch<{ ok: boolean; transaction: Transaction; whatsapp_reply: string }>("/api/ai/whatsapp-simulate", {
+  return apiFetch<{ ok: boolean; whatsapp_reply: string; transaction: Transaction }>("/api/ai/whatsapp-simulate", {
     method: "POST",
-    body: JSON.stringify({ raw_text: rawText, channel: "whatsapp" }),
+    body: JSON.stringify({
+      raw_text: rawText,
+      channel: "whatsapp",
+    }),
   });
 }

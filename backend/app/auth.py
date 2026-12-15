@@ -96,7 +96,8 @@ def get_current_user(
 
     db = get_db()
     user = db.fetchone(
-        "SELECT id, email, name, company_name, cnpj, tax_regime, monthly_income_target, avatar_url, created_at "
+        "SELECT id, email, name, company_name, cnpj, tax_regime, monthly_income_target, "
+        "emergency_months_pf, emergency_months_pj, pj_monthly_revenue_target, avatar_url, created_at "
         "FROM users WHERE id = %s",
         (user_id,),
     )

@@ -3,14 +3,16 @@ import { AlertTriangle, CheckCircle2, Save, SlidersHorizontal, Sparkles } from "
 import { upsertMeRecord } from "../../lib/api";
 import { simulateFatorRLocal } from "../../lib/fatorR";
 import { formatBRL, formatPct } from "../../lib/format";
-import type { FatorRAnalysis, MeMonthlyRecord } from "../../types/finance";
+import type { BudgetsAnalysis, FatorRAnalysis } from "../../types/finance";
+import { BudgetSection } from "./BudgetSection";
 
 interface FatorRViewProps {
   analysis: FatorRAnalysis;
+  budgets: BudgetsAnalysis;
   onRefresh: () => void;
 }
 
-export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
+export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
   const [simProLabore, setSimProLabore] = useState<number>(analysis.current_month_pro_labore);
   const [simRevenue, setSimRevenue] = useState<number>(analysis.current_month_revenue);
   const [saving, setSaving] = useState(false);
@@ -45,7 +47,6 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
     }
   };
 
-  // Semicírculo de 56 tracinhos com marca em 28% (escala visual 0%..50%)
   const ticks = useMemo(() => {
     const n = 56;
     const pct = Math.min(50, Math.max(0, simulated.fator_r_pct));
@@ -81,11 +82,9 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
 
   return (
     <div className="space-y-5">
-      {/* Linha Superior Bento: Mostrador Fator R + Diagnóstico & Economia */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Mostrador Fator R */}
-        <div className="aureo-card relative overflow-hidden p-6 lg:col-span-5">
-          <div className="flex items-center justify-between">
+        <div className="aureo-card relative overflow-hidden p-5 sm:p-6 lg:col-span-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
                 Termômetro Fator R (12 Meses)
@@ -104,7 +103,7 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
           </div>
 
           <div className="mt-4 flex justify-center">
-            <svg width="300" height="175" viewBox="-150 -150 300 175" aria-label="Medidor Fator R">
+            <svg viewBox="-150 -150 300 175" className="w-full max-w-[300px] h-auto" aria-label="Medidor Fator R">
               {ticks.map((t, idx) => (
                 <line
                   key={idx}
@@ -141,8 +140,7 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
           </div>
         </div>
 
-        {/* Diagnóstico, Comparativo Anexo III vs V & Sliders */}
-        <div className="aureo-card p-6 lg:col-span-7 flex flex-col justify-between gap-4">
+        <div className="aureo-card p-5 sm:p-6 lg:col-span-7 flex flex-col justify-between gap-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
@@ -158,7 +156,7 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
                     </span>
                   </>
                 ) : (
-                  "Comparativo de Carga Tributária (DAS + INSS + IRRF)"
+                  "Comparativo Tributário (DAS + INSS + IRRF)"
                 )}
               </h3>
             </div>
@@ -174,7 +172,6 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
             </button>
           </div>
 
-          {/* Sliders em Tempo Real */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 rounded-2xl border border-white/10 bg-black/40 p-4">
             <div>
               <div className="flex justify-between text-xs">
@@ -208,7 +205,6 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
             </div>
           </div>
 
-          {/* Comparativo Side-by-Side Anexo III vs Anexo V */}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="rounded-2xl border border-[#E8FF1F]/30 bg-[#E8FF1F]/[0.06] p-4">
               <div className="flex items-center justify-between">
@@ -221,7 +217,7 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
                   <span className="aureo-mono">{formatBRL(a3.pro_labore)}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span>DAS + INSS (11%) + IRRF</span>
+                  <span>DAS + INSS + IRRF</span>
                   <span className="aureo-mono">
                     {formatBRL(a3.das)} + {formatBRL(a3.inss)} + {formatBRL(a3.irrf)}
                   </span>
@@ -244,7 +240,7 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
                   <span className="aureo-mono">{formatBRL(a5.pro_labore)}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span>DAS + INSS (11%) + IRRF</span>
+                  <span>DAS + INSS + IRRF</span>
                   <span className="aureo-mono">
                     {formatBRL(a5.das)} + {formatBRL(a5.inss)} + {formatBRL(a5.irrf)}
                   </span>
@@ -257,7 +253,6 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
             </div>
           </div>
 
-          {/* Recomendações e Persistência */}
           <div className="space-y-1.5 text-xs text-zinc-300">
             {simulated.guidance.map((g, i) => (
               <div key={i} className="flex items-start gap-2">
@@ -276,7 +271,7 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
             <button
               type="button"
               disabled={saving}
-              onClick={() => handleApplyCurrentMonth(simProLabore, simRevenue)}
+              onClick={() => void handleApplyCurrentMonth(simProLabore, simRevenue)}
               className="flex items-center gap-2 rounded-xl bg-white px-4 py-2 text-xs font-semibold text-black hover:bg-zinc-200 disabled:opacity-50 cursor-pointer"
             >
               <Save className="h-3.5 w-3.5" />
@@ -286,16 +281,19 @@ export function FatorRView({ analysis, onRefresh }: FatorRViewProps) {
         </div>
       </div>
 
+      {/* Orçamento de Despesas PJ (Burn Rate) */}
+      <BudgetSection budgets={budgets} scope="PJ_ME" onRefresh={onRefresh} />
+
       {/* Tabela dos Últimos 12 Meses */}
-      <div className="aureo-card p-6">
+      <div className="aureo-card p-5 sm:p-6">
         <div className="flex items-center justify-between mb-4">
           <div>
             <h3 className="text-base font-semibold text-white">Histórico Fiscal 12 Meses (RBT12 × FS12)</h3>
             <p className="text-xs text-zinc-400">Base móvel usada pela Receita Federal para apuração mensal do Fator R</p>
           </div>
         </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
+        <div className="overflow-x-auto no-scrollbar">
+          <table className="w-full min-w-[560px] text-left text-xs">
             <thead>
               <tr className="border-b border-white/10 text-zinc-400 uppercase tracking-wider text-[10px]">
                 <th className="py-2.5 pr-4">Competência</th>

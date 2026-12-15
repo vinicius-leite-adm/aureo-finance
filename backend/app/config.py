@@ -22,6 +22,9 @@ CORS_ORIGINS: list[str] = [
     if origin.strip()
 ]
 
+ALLOW_PUBLIC_REGISTRATION: bool = os.getenv("ALLOW_PUBLIC_REGISTRATION", "false").strip().lower() == "true"
+ALLOW_DEMO_SHORTCUT: bool = os.getenv("ALLOW_DEMO_SHORTCUT", "false").strip().lower() == "true"
+
 FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"
 FRONTEND_PUBLIC_DIR = BASE_DIR.parent / "frontend" / "public"
 STATIC_FALLBACK_DIR = BASE_DIR / "static"

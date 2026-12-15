@@ -1,4 +1,4 @@
-import type { DashboardPayload } from "../types/finance";
+import type { DashboardPayload, FinanceScope } from "../types/finance";
 
 const DB_NAME = "aureo-offline-db";
 const DB_VERSION = 1;
@@ -56,13 +56,13 @@ export async function saveAuthTokenMeta(token: string | null): Promise<void> {
   }
 }
 
-export async function saveDashboardSnapshot(data: DashboardPayload): Promise<void> {
+export async function saveDashboardSnapshot(data: DashboardPayload, scope: FinanceScope): Promise<void> {
   try {
     const db = await openDB();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_CACHE, "readwrite");
       tx.objectStore(STORE_CACHE).put({
-        key: "dashboard_snapshot",
+        key: `dashboard_snapshot_${scope}`,
         value: data,
         updated_at: new Date().toISOString(),
       });
@@ -74,17 +74,34 @@ export async function saveDashboardSnapshot(data: DashboardPayload): Promise<voi
   }
 }
 
-export async function loadDashboardSnapshot(): Promise<DashboardPayload | null> {
+export async function loadDashboardSnapshot(scope: FinanceScope): Promise<DashboardPayload | null> {
   try {
     const db = await openDB();
     return await new Promise((resolve, reject) => {
       const tx = db.transaction(STORE_CACHE, "readonly");
-      const req = tx.objectStore(STORE_CACHE).get("dashboard_snapshot");
+      const req = tx.objectStore(STORE_CACHE).get(`dashboard_snapshot_${scope}`);
       req.onsuccess = () => resolve(req.result?.value ?? null);
       req.onerror = () => reject(req.error);
     });
   } catch {
     return null;
+  }
+}
+
+export async function clearDashboardSnapshots(): Promise<void> {
+  try {
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_CACHE, "readwrite");
+      const store = tx.objectStore(STORE_CACHE);
+      store.delete("dashboard_snapshot");
+      store.delete("dashboard_snapshot_PF");
+      store.delete("dashboard_snapshot_PJ_ME");
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore
   }
 }
 

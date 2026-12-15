@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS users (
     cnpj TEXT DEFAULT '00.000.000/0001-00',
     tax_regime TEXT DEFAULT 'simples_anexo_v_fator_r',
     monthly_income_target REAL DEFAULT 18500.00,
+    emergency_months_pf INTEGER NOT NULL DEFAULT 6,
+    emergency_months_pj INTEGER NOT NULL DEFAULT 4,
+    pj_monthly_revenue_target REAL NOT NULL DEFAULT 22000.00,
     avatar_url TEXT DEFAULT '',
     created_at TEXT NOT NULL
 );
@@ -29,11 +32,35 @@ CREATE TABLE IF NOT EXISTS users (
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL DEFAULT 'PF',
     name TEXT NOT NULL,
     account_type TEXT NOT NULL,
     balance REAL NOT NULL DEFAULT 0,
     currency TEXT NOT NULL DEFAULT 'BRL',
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS credit_cards (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL DEFAULT 'PF',
+    name TEXT NOT NULL,
+    brand TEXT NOT NULL DEFAULT 'Mastercard',
+    closing_day INTEGER NOT NULL DEFAULT 5,
+    due_day INTEGER NOT NULL DEFAULT 12,
+    credit_limit REAL NOT NULL DEFAULT 10000.0,
+    accent_color TEXT NOT NULL DEFAULT '#A9B2FF',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS category_budgets (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL DEFAULT 'PF',
+    category TEXT NOT NULL,
+    monthly_limit REAL NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (user_id, scope, category)
 );
 
 CREATE TABLE IF NOT EXISTS transactions (
@@ -52,6 +79,12 @@ CREATE TABLE IF NOT EXISTS transactions (
     is_recurring INTEGER NOT NULL DEFAULT 0,
     recurrence_day INTEGER,
     is_deductible_me INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'paid',
+    due_date TEXT,
+    credit_card_id TEXT,
+    installment_group_id TEXT,
+    installment_number INTEGER,
+    installment_total INTEGER,
     source TEXT NOT NULL DEFAULT 'manual',
     ai_confidence REAL,
     ai_rationale TEXT DEFAULT '',
@@ -79,6 +112,8 @@ CREATE TABLE IF NOT EXISTS me_monthly_records (
 CREATE TABLE IF NOT EXISTS goals (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL DEFAULT 'PF',
+    is_emergency_fund INTEGER NOT NULL DEFAULT 0,
     name TEXT NOT NULL,
     category TEXT NOT NULL DEFAULT 'reserva',
     target_amount REAL NOT NULL,
@@ -87,6 +122,9 @@ CREATE TABLE IF NOT EXISTS goals (
     annual_yield_rate REAL NOT NULL DEFAULT 10.5,
     target_date TEXT,
     priority INTEGER NOT NULL DEFAULT 1,
+    image_url TEXT NOT NULL DEFAULT '',
+    accent_color TEXT NOT NULL DEFAULT '#E8FF1F',
+    notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -94,16 +132,18 @@ CREATE TABLE IF NOT EXISTS goals (
 CREATE TABLE IF NOT EXISTS balance_snapshots (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL DEFAULT 'PF',
     snapshot_date TEXT NOT NULL,
     fiat REAL NOT NULL DEFAULT 0,
     stocks REAL NOT NULL DEFAULT 0,
     crypto REAL NOT NULL DEFAULT 0,
-    UNIQUE (user_id, snapshot_date)
+    UNIQUE (user_id, scope, snapshot_date)
 );
 
 CREATE TABLE IF NOT EXISTS vault_documents (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL DEFAULT 'PJ_ME',
     folder_key TEXT NOT NULL,
     name TEXT NOT NULL,
     meta TEXT NOT NULL DEFAULT '',
@@ -126,8 +166,9 @@ CREATE TABLE IF NOT EXISTS sync_log (
 
 CREATE INDEX IF NOT EXISTS idx_tx_user_date ON transactions (user_id, occurred_on DESC);
 CREATE INDEX IF NOT EXISTS idx_tx_user_cc ON transactions (user_id, cost_center);
+CREATE INDEX IF NOT EXISTS idx_cards_user_scope ON credit_cards (user_id, scope);
+CREATE INDEX IF NOT EXISTS idx_budgets_user_scope ON category_budgets (user_id, scope);
 CREATE INDEX IF NOT EXISTS idx_me_user_month ON me_monthly_records (user_id, competence_month DESC);
-CREATE INDEX IF NOT EXISTS idx_snap_user_date ON balance_snapshots (user_id, snapshot_date ASC);
 CREATE INDEX IF NOT EXISTS idx_vault_user_folder ON vault_documents (user_id, folder_key);
 """
 
@@ -151,11 +192,19 @@ def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
             out[k] = v.isoformat()
         elif isinstance(v, uuid.UUID):
             out[k] = str(v)
-        elif k in ("is_fixed", "is_recurring", "is_deductible_me"):
+        elif k in ("is_fixed", "is_recurring", "is_deductible_me", "is_emergency_fund"):
             out[k] = bool(v)
         else:
             out[k] = v
     return out
+
+
+def _add_months(d: date, delta_months: int) -> date:
+    total = (d.year * 12 + (d.month - 1)) + delta_months
+    yr = total // 12
+    mo = (total % 12) + 1
+    day = min(d.day, 28)
+    return date(yr, mo, day)
 
 
 class Database:
@@ -213,7 +262,6 @@ class Database:
                 for p in params
             )
             return sql, adapted_params
-        # SQLite uses ? placeholders and integer booleans
         adapted_sql = sql.replace("%s", "?")
         adapted_params_list = []
         for p in params:
@@ -252,6 +300,80 @@ class Database:
             finally:
                 conn.close()
 
+    def _sqlite_columns(self, conn: sqlite3.Connection, table: str) -> set[str]:
+        cur = conn.execute(f"PRAGMA table_info({table})")
+        return {row[1] for row in cur.fetchall()}
+
+    def _upgrade_sqlite_if_needed(self, conn: sqlite3.Connection) -> None:
+        alters = {
+            "users": [
+                ("emergency_months_pf", "INTEGER NOT NULL DEFAULT 6"),
+                ("emergency_months_pj", "INTEGER NOT NULL DEFAULT 4"),
+                ("pj_monthly_revenue_target", "REAL NOT NULL DEFAULT 22000.00"),
+            ],
+            "accounts": [
+                ("scope", "TEXT NOT NULL DEFAULT 'PF'"),
+            ],
+            "transactions": [
+                ("status", "TEXT NOT NULL DEFAULT 'paid'"),
+                ("due_date", "TEXT"),
+                ("credit_card_id", "TEXT"),
+                ("installment_group_id", "TEXT"),
+                ("installment_number", "INTEGER"),
+                ("installment_total", "INTEGER"),
+            ],
+            "goals": [
+                ("scope", "TEXT NOT NULL DEFAULT 'PF'"),
+                ("is_emergency_fund", "INTEGER NOT NULL DEFAULT 0"),
+                ("image_url", "TEXT NOT NULL DEFAULT ''"),
+                ("accent_color", "TEXT NOT NULL DEFAULT '#E8FF1F'"),
+                ("notes", "TEXT NOT NULL DEFAULT ''"),
+            ],
+            "vault_documents": [
+                ("scope", "TEXT NOT NULL DEFAULT 'PJ_ME'"),
+            ],
+        }
+        for table, cols in alters.items():
+            existing = self._sqlite_columns(conn, table)
+            for col_name, col_def in cols:
+                if col_name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+        snap_cols = self._sqlite_columns(conn, "balance_snapshots")
+        if "scope" not in snap_cols:
+            conn.execute(
+                """
+                CREATE TABLE balance_snapshots_v2 (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    scope TEXT NOT NULL DEFAULT 'PF',
+                    snapshot_date TEXT NOT NULL,
+                    fiat REAL NOT NULL DEFAULT 0,
+                    stocks REAL NOT NULL DEFAULT 0,
+                    crypto REAL NOT NULL DEFAULT 0,
+                    UNIQUE (user_id, scope, snapshot_date)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO balance_snapshots_v2 (id, user_id, scope, snapshot_date, fiat, stocks, crypto)
+                SELECT id, user_id, 'PF', snapshot_date, fiat, stocks, crypto FROM balance_snapshots
+                """
+            )
+            conn.execute("DROP TABLE balance_snapshots")
+            conn.execute("ALTER TABLE balance_snapshots_v2 RENAME TO balance_snapshots")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_snap_user_date ON balance_snapshots (user_id, scope, snapshot_date ASC)")
+
+        conn.execute("UPDATE accounts SET scope = 'PJ_ME' WHERE account_type = 'pj_me'")
+        conn.execute("UPDATE transactions SET due_date = occurred_on WHERE due_date IS NULL")
+        conn.execute("UPDATE goals SET scope = 'PJ_ME' WHERE (lower(name) LIKE '% me%' OR lower(name) LIKE '%me)%' OR lower(category) = 'equipamentos') AND scope = 'PF'")
+        conn.execute("UPDATE goals SET is_emergency_fund = 1 WHERE lower(category) = 'reserva' OR lower(name) LIKE '%emergência%' OR lower(name) LIKE '%emergencia%'")
+        conn.execute("UPDATE vault_documents SET scope = 'PF' WHERE folder_key IN ('irpf_prolabore', 'pessoal_docs', 'recibos_pf', 'garantias_pf')")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tx_user_due ON transactions (user_id, due_date DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_goals_user_scope ON goals (user_id, scope)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_snap_user_date ON balance_snapshots (user_id, scope, snapshot_date ASC)")
+
     def ensure_initialized(self) -> None:
         if self._initialized:
             return
@@ -261,33 +383,49 @@ class Database:
             conn = self._connect()
             try:
                 if self.is_postgres:
-                    mig_path = Path(__file__).resolve().parent.parent / "migrations" / "001_init.sql"
-                    raw_sql = mig_path.read_text(encoding="utf-8")
-                    clean_lines = [ln for ln in raw_sql.splitlines() if not ln.strip().startswith("--")]
-                    statements = [s.strip() for s in "\n".join(clean_lines).split(";") if s.strip()]
-                    cur = conn.cursor()
-                    for stmt in statements:
-                        cur.execute(stmt)
+                    mig_dir = Path(__file__).resolve().parent.parent / "migrations"
+                    for filename in ("001_init.sql", "002_v2_upgrade.sql"):
+                        mig_path = mig_dir / filename
+                        if mig_path.is_file():
+                            raw_sql = mig_path.read_text(encoding="utf-8")
+                            clean_lines = [ln for ln in raw_sql.splitlines() if not ln.strip().startswith("--")]
+                            statements = [s.strip() for s in "\n".join(clean_lines).split(";") if s.strip()]
+                            cur = conn.cursor()
+                            for stmt in statements:
+                                cur.execute(stmt)
                     conn.commit()
                 else:
                     conn.executescript(SQLITE_SCHEMA)
+                    self._upgrade_sqlite_if_needed(conn)
                     conn.commit()
             finally:
                 conn.close()
             self._initialized = True
-        self.ensure_demo_user_seeded()
+        demo = self.ensure_demo_user_seeded()
+        users = self.fetchall("SELECT id FROM users")
+        for u in users:
+            self.ensure_v2_data_seeded(u["id"])
+        if demo and not any(u["id"] == demo["id"] for u in users):
+            self.ensure_v2_data_seeded(demo["id"])
 
     def ensure_demo_user_seeded(self) -> dict[str, Any]:
         demo_email = "demo@aureo.app"
-        existing = self.fetchone("SELECT id, email, name, company_name, cnpj, tax_regime, monthly_income_target, avatar_url, created_at FROM users WHERE email = %s", (demo_email,))
-        if existing:
-            return existing
+        cols = (
+            "id, email, name, company_name, cnpj, tax_regime, monthly_income_target, "
+            "emergency_months_pf, emergency_months_pj, pj_monthly_revenue_target, avatar_url, created_at"
+        )
+        existing_any = self.fetchone(f"SELECT {cols} FROM users ORDER BY created_at ASC LIMIT 1")
+        if existing_any:
+            return existing_any
         user_id = str(uuid.uuid4())
         now = _now_iso()
         self.execute(
             """
-            INSERT INTO users (id, email, name, password_hash, company_name, cnpj, tax_regime, monthly_income_target, avatar_url, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO users (
+                id, email, name, password_hash, company_name, cnpj, tax_regime,
+                monthly_income_target, emergency_months_pf, emergency_months_pj,
+                pj_monthly_revenue_target, avatar_url, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             (
                 user_id,
@@ -297,64 +435,291 @@ class Database:
                 "Costa Studio Digital ME",
                 "42.819.340/0001-12",
                 "simples_anexo_v_fator_r",
-                18500.00,
+                13200.00,
+                6,
+                4,
+                22000.00,
                 "",
                 now,
             ),
         )
         self.seed_user_sample_data(user_id)
-        return self.fetchone("SELECT id, email, name, company_name, cnpj, tax_regime, monthly_income_target, avatar_url, created_at FROM users WHERE id = %s", (user_id,))  # type: ignore
+        return self.fetchone(f"SELECT {cols} FROM users WHERE id = %s", (user_id,))  # type: ignore
+
+    def ensure_v2_data_seeded(self, user_id: str) -> None:
+        marker_id = f"v2-bootstrap-{user_id}"
+        already = self.fetchone(
+            "SELECT id FROM sync_log WHERE user_id = %s AND client_mutation_id = %s",
+            (user_id, marker_id),
+        )
+        if already:
+            return
+
+        now = _now_iso()
+        today = date.today()
+        comp_curr = f"{today.year:04d}-{today.month:02d}"
+
+        # 1. Garante histórico de snapshots PJ_ME
+        pj_snaps = self.fetchone("SELECT id FROM balance_snapshots WHERE user_id = %s AND scope = %s LIMIT 1", (user_id, "PJ_ME"))
+        if not pj_snaps:
+            for i in range(18):
+                offset_months = 17 - i
+                snap_dt = _add_months(today.replace(day=1), -offset_months)
+                t = i / 17.0
+                fiat = round(6400 + t * 5426 + math.sin(i * 0.7) * 650, 2)
+                stocks = round(3200 + t * 4800 + math.cos(i * 0.5) * 400, 2)
+                crypto = round(800 + t * 600, 2)
+                self.execute(
+                    "INSERT INTO balance_snapshots (id, user_id, scope, snapshot_date, fiat, stocks, crypto) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    (str(uuid.uuid4()), user_id, "PJ_ME", snap_dt.isoformat(), fiat, stocks, crypto),
+                )
+
+        # 2. Garante Cartões PF e PJ
+        existing_cards = self.fetchall("SELECT * FROM credit_cards WHERE user_id = %s", (user_id,))
+        pf_card = next((c for c in existing_cards if c.get("scope") == "PF"), None)
+        pj_card = next((c for c in existing_cards if c.get("scope") == "PJ_ME"), None)
+        if not pf_card:
+            pf_card_id = str(uuid.uuid4())
+            self.execute(
+                """
+                INSERT INTO credit_cards (id, user_id, scope, name, brand, closing_day, due_day, credit_limit, accent_color, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (pf_card_id, user_id, "PF", "Nubank Ultravioleta", "Mastercard", 4, 11, 16000.0, "#A9B2FF", now),
+            )
+            pf_card = {"id": pf_card_id}
+        if not pj_card:
+            pj_card_id = str(uuid.uuid4())
+            self.execute(
+                """
+                INSERT INTO credit_cards (id, user_id, scope, name, brand, closing_day, due_day, credit_limit, accent_color, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (pj_card_id, user_id, "PJ_ME", "Cora Black ME", "Visa", 10, 17, 22000.0, "#34D399", now),
+            )
+            pj_card = {"id": pj_card_id}
+
+        # 3. Garante Orçamentos por Categoria PF e PJ
+        existing_budgets = self.fetchall("SELECT id FROM category_budgets WHERE user_id = %s LIMIT 1", (user_id,))
+        if not existing_budgets:
+            starter_budgets = [
+                ("PF", "Moradia", 3500.00),
+                ("PF", "Alimentação", 1800.00),
+                ("PF", "Saúde", 1100.00),
+                ("PF", "Lazer & Restaurantes", 950.00),
+                ("PF", "Transporte", 650.00),
+                ("PJ_ME", "Software & Cloud", 950.00),
+                ("PJ_ME", "Contabilidade & Tributos", 600.00),
+                ("PJ_ME", "Alimentação Corporativa", 500.00),
+                ("PJ_ME", "Transporte & Mobilidade", 400.00),
+            ]
+            for sc, cat, lim in starter_budgets:
+                self.execute(
+                    """
+                    INSERT INTO category_budgets (id, user_id, scope, category, monthly_limit, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    """,
+                    (str(uuid.uuid4()), user_id, sc, cat, lim, now),
+                )
+
+        # 4. Garante contas pendentes & parcelamentos de demonstração no fluxo de caixa vivo
+        pending_tx = self.fetchone(
+            "SELECT id FROM transactions WHERE user_id = %s AND status = %s AND deleted_at IS NULL LIMIT 1",
+            (user_id, "pending"),
+        )
+        if not pending_tx:
+            acc_pf = self.fetchone("SELECT id FROM accounts WHERE user_id = %s AND scope = %s LIMIT 1", (user_id, "PF"))
+            acc_pj = self.fetchone("SELECT id FROM accounts WHERE user_id = %s AND scope = %s LIMIT 1", (user_id, "PJ_ME"))
+            pf_acc_id = acc_pf["id"] if acc_pf else None
+            pj_acc_id = acc_pj["id"] if acc_pj else None
+
+            due_20 = date(today.year, today.month, 20).isoformat()
+            due_22 = date(today.year, today.month, 22).isoformat()
+            due_25 = date(today.year, today.month, 25).isoformat()
+            pending_seeds = [
+                ("NF-e #420 · Retainer Mensal (A Receber)", 6400.00, "income", "Faturamento Serviços", "PJ_ME", "pix", False, "pending", due_25, None, None, None, None, pj_acc_id),
+                ("DAS Simples Nacional (Previsto)", 1860.00, "expense", "Contabilidade & Tributos", "PJ_ME", "boleto", True, "pending", due_20, None, None, None, None, pj_acc_id),
+                ("Energia Elétrica + Gás", 345.00, "expense", "Utilidades", "PF", "boleto", True, "pending", due_22, None, None, None, None, pf_acc_id),
+            ]
+            # Parcelamento PF 3x e PJ 4x
+            grp_pf = str(uuid.uuid4())
+            for n in range(1, 4):
+                d_inst = _add_months(date(today.year, today.month, 11), n - 1)
+                pending_seeds.append(
+                    (f"Passagem & Hotel Férias ({n}/3)", 480.00, "expense", "Lazer & Restaurantes", "PF", "cartao_credito", False, "paid" if n == 1 and today.day >= 11 else "pending", d_inst.isoformat(), pf_card["id"], grp_pf, n, 3, pf_acc_id)
+                )
+            grp_pj = str(uuid.uuid4())
+            for n in range(1, 5):
+                d_inst = _add_months(date(today.year, today.month, 17), n - 1)
+                pending_seeds.append(
+                    (f"MacBook Pro M4 Estúdio ({n}/4)", 1150.00, "expense", "Equipamentos", "PJ_ME", "cartao_credito", False, "paid" if n == 1 and today.day >= 17 else "pending", d_inst.isoformat(), pj_card["id"], grp_pj, n, 4, pj_acc_id)
+                )
+
+            for desc, amt, ttype, cat, cc, pm, fix, st, ddt, card_id, grp, inum, itot, aid in pending_seeds:
+                self.execute(
+                    """
+                    INSERT INTO transactions (
+                        id, user_id, account_id, client_mutation_id, description, amount, tx_type, category,
+                        subcategory, cost_center, payment_method, is_fixed, is_recurring, recurrence_day,
+                        is_deductible_me, status, due_date, credit_card_id, installment_group_id,
+                        installment_number, installment_total, source, ai_confidence, ai_rationale,
+                        occurred_on, created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        user_id,
+                        aid,
+                        f"seed-v2-{uuid.uuid4()}",
+                        desc,
+                        amt,
+                        ttype,
+                        cat,
+                        "Parcelado" if itot else "",
+                        cc,
+                        pm,
+                        fix,
+                        fix,
+                        date.fromisoformat(ddt).day,
+                        cc == "PJ_ME",
+                        st,
+                        ddt,
+                        card_id,
+                        grp,
+                        inum,
+                        itot,
+                        "manual",
+                        None,
+                        "",
+                        ddt,
+                        now,
+                        now,
+                    ),
+                )
+
+        # 5. Garante Reserva de Emergência PJ (Capital de Giro) e flag PF
+        pj_emerg = self.fetchone(
+            "SELECT id FROM goals WHERE user_id = %s AND scope = %s AND is_emergency_fund = %s LIMIT 1",
+            (user_id, "PJ_ME", True),
+        )
+        if not pj_emerg:
+            self.execute(
+                """
+                INSERT INTO goals (
+                    id, user_id, scope, is_emergency_fund, name, category, target_amount, current_amount,
+                    monthly_contribution, annual_yield_rate, target_date, priority, image_url, accent_color,
+                    notes, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    str(uuid.uuid4()),
+                    user_id,
+                    "PJ_ME",
+                    True,
+                    "Capital de Giro & Runway (4M)",
+                    "reserva",
+                    24000.00,
+                    11826.00,
+                    1500.00,
+                    10.8,
+                    (today + timedelta(days=240)).isoformat(),
+                    1,
+                    "https://images.unsplash.com/photo-1486406146926-c627a92ad1ab?w=900&q=80&auto=format&fit=crop",
+                    "#34D399",
+                    "Reserva operacional para cobrir pró-labore, contabilidade e cloud por 4 meses.",
+                    now,
+                    now,
+                ),
+            )
+
+        # Garante imagens iniciais em metas antigas sem image_url para Vision Board ficar atraente logo de cara
+        goals_without_img = self.fetchall("SELECT id, category, is_emergency_fund, scope FROM goals WHERE user_id = %s", (user_id,))
+        for g in goals_without_img:
+            if g.get("category") == "reserva" and g.get("scope") == "PF":
+                self.execute(
+                    "UPDATE goals SET is_emergency_fund = %s, image_url = COALESCE(NULLIF(image_url, ''), %s), accent_color = %s WHERE id = %s",
+                    (True, "https://images.unsplash.com/photo-1579621970795-87facc2f976d?w=900&q=80&auto=format&fit=crop", "#E8FF1F", g["id"]),
+                )
+            elif g.get("category") == "investimentos":
+                self.execute(
+                    "UPDATE goals SET image_url = COALESCE(NULLIF(image_url, ''), %s), accent_color = %s WHERE id = %s",
+                    ("https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=900&q=80&auto=format&fit=crop", "#A9B2FF", g["id"]),
+                )
+            elif g.get("category") == "equipamentos":
+                self.execute(
+                    "UPDATE goals SET scope = %s, image_url = COALESCE(NULLIF(image_url, ''), %s), accent_color = %s WHERE id = %s",
+                    ("PJ_ME", "https://images.unsplash.com/photo-1498050108023-c5249f4df085?w=900&q=80&auto=format&fit=crop", "#60A5FA", g["id"]),
+                )
+
+        # 6. Garante documentos PF no Cofre se ainda não houver nenhum com pasta PF dedicada
+        pf_doc = self.fetchone(
+            "SELECT id FROM vault_documents WHERE user_id = %s AND scope = %s AND folder_key IN (%s, %s, %s) LIMIT 1",
+            (user_id, "PF", "pessoal_docs", "recibos_pf", "garantias_pf"),
+        )
+        if not pf_doc:
+            pf_docs = [
+                ("PF", "pessoal_docs", f"Declaração IRPF {today.year - 1}", "Recibo Receita Federal · PDF", None, str(today.year - 1)),
+                ("PF", "recibos_pf", "Supermercado Pão de Açúcar", "WhatsApp IA · R$ 642,80", 642.80, comp_curr),
+                ("PF", "garantias_pf", "Apólice Seguro Residencial", "Vigência Anual · R$ 1.180", 1180.00, str(today.year)),
+            ]
+            for sc, fk, nm, mt, am, cp in pf_docs:
+                self.execute(
+                    """
+                    INSERT INTO vault_documents (id, user_id, scope, folder_key, name, meta, amount, competence, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (str(uuid.uuid4()), user_id, sc, fk, nm, mt, am, cp, now),
+                )
+
+        self.execute(
+            """
+            INSERT INTO sync_log (id, user_id, client_mutation_id, entity_type, operation, entity_id, status, processed_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (str(uuid.uuid4()), user_id, marker_id, "system", "BOOTSTRAP", user_id, "applied", now),
+        )
 
     def seed_user_sample_data(self, user_id: str) -> None:
         now = _now_iso()
         today = date.today()
 
-        # 1. Contas
+        # 1. Contas (separadas estritamente por PF e PJ_ME)
         acc_checking = str(uuid.uuid4())
         acc_pj = str(uuid.uuid4())
         acc_stocks = str(uuid.uuid4())
         acc_crypto = str(uuid.uuid4())
         accounts = [
-            (acc_checking, user_id, "Nubank PF & Reserva", "checking", 14250.00, "BRL", now),
-            (acc_pj, user_id, "Cora PJ (ME)", "pj_me", 11826.00, "BRL", now),
-            (acc_stocks, user_id, "BTG Ações & ETFs", "stocks", 34680.00, "BRL", now),
-            (acc_crypto, user_id, "Ledger Cripto", "crypto", 15420.00, "BRL", now),
+            (acc_checking, user_id, "PF", "Nubank PF & Reserva", "checking", 14250.00, "BRL", now),
+            (acc_pj, user_id, "PJ_ME", "Cora PJ (ME)", "pj_me", 11826.00, "BRL", now),
+            (acc_stocks, user_id, "PF", "BTG Ações & ETFs", "stocks", 34680.00, "BRL", now),
+            (acc_crypto, user_id, "PF", "Ledger Cripto", "crypto", 15420.00, "BRL", now),
         ]
         for a in accounts:
             self.execute(
-                "INSERT INTO accounts (id, user_id, name, account_type, balance, currency, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                "INSERT INTO accounts (id, user_id, scope, name, account_type, balance, currency, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
                 a,
             )
 
-        # 2. 18 meses de balance_snapshots (para o FinanceBento ter 12M e Tudo completos)
+        # 2. 18 meses de balance_snapshots PF e PJ_ME
         for i in range(18):
             offset_months = 17 - i
-            yr = today.year
-            mo = today.month - offset_months
-            while mo <= 0:
-                mo += 12
-                yr -= 1
-            snap_dt = date(yr, mo, 1)
+            snap_dt = _add_months(today.replace(day=1), -offset_months)
             t = i / 17.0
-            fiat = round(16800 + t * 9276 + math.sin(i * 0.85) * 950, 2)
+            fiat = round(10800 + t * 5200 + math.sin(i * 0.85) * 650, 2)
             stocks = round(18500 + t * 16180 + math.sin(i * 0.6) * 1400, 2)
             crypto = round(max(4200, 6800 + t * 8620 + math.cos(i * 0.7) * 1800), 2)
             self.execute(
-                "INSERT INTO balance_snapshots (id, user_id, snapshot_date, fiat, stocks, crypto) VALUES (%s, %s, %s, %s, %s, %s)",
-                (str(uuid.uuid4()), user_id, snap_dt.isoformat(), fiat, stocks, crypto),
+                "INSERT INTO balance_snapshots (id, user_id, scope, snapshot_date, fiat, stocks, crypto) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                (str(uuid.uuid4()), user_id, "PF", snap_dt.isoformat(), fiat, stocks, crypto),
             )
 
-        # 3. 12 meses de registros da ME (Fator R ~ 26.4% -> oportunidade clara de otimização para 28%!)
+        # 3. 12 meses de registros da ME
         me_revenues = [16400, 17200, 18900, 17800, 19500, 20400, 18600, 21200, 19800, 22400, 20900, 21800]
         me_prolabores = [4100, 4100, 4400, 4400, 4600, 4800, 4800, 5000, 5000, 5200, 5200, 5400]
         for i in range(12):
             offset_months = 11 - i
-            yr = today.year
-            mo = today.month - offset_months
-            while mo <= 0:
-                mo += 12
-                yr -= 1
-            comp = f"{yr:04d}-{mo:02d}"
+            comp_dt = _add_months(today.replace(day=1), -offset_months)
+            comp = f"{comp_dt.year:04d}-{comp_dt.month:02d}"
             rev = float(me_revenues[i])
             pro = float(me_prolabores[i])
             charges = round(pro * 0.11, 2)
@@ -367,18 +732,12 @@ class Database:
                 (str(uuid.uuid4()), user_id, comp, rev, pro, 0.0, charges, das, "Competência consolidada", now),
             )
 
-        # 4. Transações dos últimos 3 meses (PF e PJ_ME, fixas/recorrentes, IA/WhatsApp)
+        # 4. Transações dos últimos 3 meses (PF e PJ_ME)
         def month_day(months_ago: int, day_num: int) -> str:
-            yr = today.year
-            mo = today.month - months_ago
-            while mo <= 0:
-                mo += 12
-                yr -= 1
-            d_clamped = min(day_num, 28)
-            return date(yr, mo, d_clamped).isoformat()
+            d = _add_months(today.replace(day=1), -months_ago)
+            return date(d.year, d.month, min(day_num, 28)).isoformat()
 
         seed_txs = [
-            # Mês atual
             ("Pró-labore ME · Competência", 5400.00, "income", "Pró-Labore", "Retirada Sócia", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(0, 5)),
             ("Distribuição de Lucros ME", 7800.00, "income", "Distribuição de Lucros", "Isento IR", "PF", "pix", False, True, 10, False, "manual", None, "", month_day(0, 10)),
             ("NF-e #418 · Consultoria Produto", 14200.00, "income", "Faturamento Serviços", "B2B", "PJ_ME", "pix", False, False, None, False, "manual", None, "", month_day(0, 8)),
@@ -394,13 +753,11 @@ class Database:
             ("Almoço cliente café reuniões", 148.50, "expense", "Alimentação Corporativa", "Reunião Cliente", "PJ_ME", "pix", False, False, None, True, "whatsapp", 0.91, "Despesa comercial com cliente identificada no texto via WhatsApp.", month_day(0, 11)),
             ("Academia SmartFit", 139.90, "expense", "Bem-Estar", "Academia", "PF", "cartao_credito", True, True, 7, False, "manual", None, "", month_day(0, 7)),
             ("Uber aeroporto visita técnica", 86.40, "expense", "Transporte & Mobilidade", "Aplicativo", "PJ_ME", "cartao_credito", False, False, None, True, "n8n", 0.93, "Deslocamento profissional para atendimento PJ.", month_day(0, 13)),
-            # Mês anterior
             ("Pró-labore ME · Competência", 5200.00, "income", "Pró-Labore", "Retirada Sócia", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(1, 5)),
             ("Distribuição de Lucros ME", 7400.00, "income", "Distribuição de Lucros", "Isento IR", "PF", "pix", False, True, 10, False, "manual", None, "", month_day(1, 10)),
             ("Aluguel Apartamento", 2650.00, "expense", "Moradia", "Aluguel", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(1, 5)),
             ("Supermercado Carrefour", 1120.40, "expense", "Alimentação", "Supermercado", "PF", "cartao_credito", False, False, None, False, "manual", None, "", month_day(1, 16)),
             ("Contabilidade Digital ME", 389.00, "expense", "Contabilidade & Tributos", "Honorários", "PJ_ME", "boleto", True, True, 8, True, "manual", None, "", month_day(1, 8)),
-            # 2 meses atrás
             ("Pró-labore ME · Competência", 5200.00, "income", "Pró-Labore", "Retirada Sócia", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(2, 5)),
             ("Distribuição de Lucros ME", 7100.00, "income", "Distribuição de Lucros", "Isento IR", "PF", "pix", False, True, 10, False, "manual", None, "", month_day(2, 10)),
             ("Aluguel Apartamento", 2650.00, "expense", "Moradia", "Aluguel", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(2, 5)),
@@ -412,9 +769,9 @@ class Database:
                 INSERT INTO transactions (
                     id, user_id, account_id, client_mutation_id, description, amount, tx_type,
                     category, subcategory, cost_center, payment_method, is_fixed, is_recurring,
-                    recurrence_day, is_deductible_me, source, ai_confidence, ai_rationale,
+                    recurrence_day, is_deductible_me, status, due_date, source, ai_confidence, ai_rationale,
                     occurred_on, created_at, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     str(uuid.uuid4()),
@@ -432,6 +789,8 @@ class Database:
                     rec,
                     rday,
                     ded,
+                    "paid",
+                    occ,
                     src,
                     conf,
                     rat,
@@ -441,42 +800,48 @@ class Database:
                 ),
             )
 
-        # 5. Metas
+        # 5. Metas PF & PJ
         seed_goals = [
-            ("Reserva de Emergência (6M)", "reserva", 48000.00, 26076.00, 1800.00, 11.2, (today + timedelta(days=365)).isoformat(), 1),
-            ("Independência · Carteira ETFs", "investimentos", 120000.00, 50100.00, 2500.00, 12.4, (today + timedelta(days=900)).isoformat(), 2),
-            ("Workstation & Setup ME", "equipamentos", 18000.00, 13680.00, 1100.00, 10.5, (today + timedelta(days=150)).isoformat(), 3),
+            ("PF", True, "Reserva de Emergência (6M)", "reserva", 48000.00, 26076.00, 1800.00, 11.2, (today + timedelta(days=365)).isoformat(), 1, "https://images.unsplash.com/photo-1579621970795-87facc2f976d?w=900&q=80&auto=format&fit=crop", "#E8FF1F", "6 meses de despesas essenciais em CDB liquidez diária 100% CDI."),
+            ("PF", False, "Independência · Carteira ETFs", "investimentos", 120000.00, 50100.00, 2500.00, 12.4, (today + timedelta(days=900)).isoformat(), 2, "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=900&q=80&auto=format&fit=crop", "#A9B2FF", "Renda passiva global (IVVB11 + Tesouro IPCA+)."),
+            ("PJ_ME", False, "Workstation & Setup ME", "equipamentos", 18000.00, 13680.00, 1100.00, 10.5, (today + timedelta(days=150)).isoformat(), 2, "https://images.unsplash.com/photo-1498050108023-c5249f4df085?w=900&q=80&auto=format&fit=crop", "#60A5FA", "Upgrade de estação de trabalho e monitores do estúdio."),
         ]
-        for gname, gcat, gtarg, gcurr, gmon, gyield, gdt, gprio in seed_goals:
+        for sc, is_em, gname, gcat, gtarg, gcurr, gmon, gyield, gdt, gprio, gimg, gacc, gnotes in seed_goals:
             self.execute(
                 """
-                INSERT INTO goals (id, user_id, name, category, target_amount, current_amount, monthly_contribution, annual_yield_rate, target_date, priority, created_at, updated_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO goals (
+                    id, user_id, scope, is_emergency_fund, name, category, target_amount, current_amount,
+                    monthly_contribution, annual_yield_rate, target_date, priority, image_url, accent_color,
+                    notes, created_at, updated_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
-                (str(uuid.uuid4()), user_id, gname, gcat, gtarg, gcurr, gmon, gyield, gdt, gprio, now, now),
+                (str(uuid.uuid4()), user_id, sc, is_em, gname, gcat, gtarg, gcurr, gmon, gyield, gdt, gprio, gimg, gacc, gnotes, now, now),
             )
 
-        # 6. Cofre Fiscal (GlassFolder documents)
+        # 6. Cofre Fiscal (PJ e PF)
         comp_curr = f"{today.year:04d}-{today.month:02d}"
         seed_docs = [
-            ("fiscal_me", f"DAS Simples · {comp_curr}", "Venc. dia 20 · R$ 3.379", 3379.00, comp_curr),
-            ("fiscal_me", "NF-e #418 · Consultoria", "PDF · R$ 14.200", 14200.00, comp_curr),
-            ("fiscal_me", "Contrato Social ME", "PDF · 840 KB", None, comp_curr),
-            ("recibos_ia", "Almoço cliente café reuniões", "WhatsApp IA · R$ 148,50", 148.50, comp_curr),
-            ("recibos_ia", "VPS Hostinger + AWS Cloud", "WhatsApp IA · R$ 284,50", 284.50, comp_curr),
-            ("recibos_ia", "Uber aeroporto visita", "n8n Webhook · R$ 86,40", 86.40, comp_curr),
-            ("irpf_prolabore", f"Recibo Pró-Labore {comp_curr}", "INSS 11% · R$ 5.400", 5400.00, comp_curr),
-            ("irpf_prolabore", "Informe Lucros Isentos", "Contabilidade · Anual", None, f"{today.year:04d}"),
-            ("irpf_prolabore", "Guia GPS / DARF INSS", "Comprovante · R$ 594", 594.00, comp_curr),
+            ("PJ_ME", "fiscal_me", f"DAS Simples · {comp_curr}", "Venc. dia 20 · R$ 3.379", 3379.00, comp_curr),
+            ("PJ_ME", "fiscal_me", "NF-e #418 · Consultoria", "PDF · R$ 14.200", 14200.00, comp_curr),
+            ("PJ_ME", "fiscal_me", "Contrato Social ME", "PDF · 840 KB", None, comp_curr),
+            ("PJ_ME", "recibos_ia", "Almoço cliente café reuniões", "WhatsApp IA · R$ 148,50", 148.50, comp_curr),
+            ("PJ_ME", "recibos_ia", "VPS Hostinger + AWS Cloud", "WhatsApp IA · R$ 284,50", 284.50, comp_curr),
+            ("PJ_ME", "recibos_ia", "Uber aeroporto visita", "n8n Webhook · R$ 86,40", 86.40, comp_curr),
+            ("PF", "irpf_prolabore", f"Recibo Pró-Labore {comp_curr}", "INSS 11% · R$ 5.400", 5400.00, comp_curr),
+            ("PF", "irpf_prolabore", "Informe Lucros Isentos", "Contabilidade · Anual", None, f"{today.year:04d}"),
+            ("PF", "irpf_prolabore", "Guia GPS / DARF INSS", "Comprovante · R$ 594", 594.00, comp_curr),
         ]
-        for fkey, dname, dmeta, damt, dcomp in seed_docs:
+        for sc, fkey, dname, dmeta, damt, dcomp in seed_docs:
             self.execute(
                 """
-                INSERT INTO vault_documents (id, user_id, folder_key, name, meta, amount, competence, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO vault_documents (id, user_id, scope, folder_key, name, meta, amount, competence, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
-                (str(uuid.uuid4()), user_id, fkey, dname, dmeta, damt, dcomp, now),
+                (str(uuid.uuid4()), user_id, sc, fkey, dname, dmeta, damt, dcomp, now),
             )
+
+        # Completa dados V2 (cartões, orçamentos, pendentes, capital de giro PJ, docs PF)
+        self.ensure_v2_data_seeded(user_id)
 
 
 _db_instance: Optional[Database] = None

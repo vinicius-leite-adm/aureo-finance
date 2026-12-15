@@ -1,33 +1,55 @@
-import React, { useState } from "react";
-import { Bot, Check, Sparkles, WifiOff, X } from "lucide-react";
+import React, { useEffect, useMemo, useState } from "react";
+import { Bot, Check, CreditCard, Sparkles, WifiOff, X } from "lucide-react";
 import { categorizeWithAI, createTransaction } from "../../lib/api";
 import { formatBRL } from "../../lib/format";
-import type { AiCategorizationResult, Transaction } from "../../types/finance";
+import type { AiCategorizationResult, CreditCardItem, FinanceScope, Transaction } from "../../types/finance";
 
 interface QuickExpenseModalProps {
   open: boolean;
+  activeScope: FinanceScope;
+  creditCards: CreditCardItem[];
   isOnline: boolean;
   onClose: () => void;
   onCreated: (tx: Transaction, queuedOffline: boolean) => void;
 }
 
-const CATEGORIES = [
+const CATEGORIES_PF = [
   "Moradia",
   "Alimentação",
-  "Alimentação Corporativa",
-  "Transporte & Mobilidade",
+  "Transporte",
   "Saúde",
   "Utilidades",
-  "Software & Cloud",
-  "Contabilidade & Tributos",
-  "Equipamentos ME",
   "Lazer & Restaurantes",
+  "Bem-Estar",
+  "Educação",
   "Pró-Labore",
-  "Faturamento Serviços",
+  "Distribuição de Lucros",
   "Outros",
 ];
 
-export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickExpenseModalProps) {
+const CATEGORIES_PJ = [
+  "Faturamento Serviços",
+  "Software & Cloud",
+  "Contabilidade & Tributos",
+  "Alimentação Corporativa",
+  "Transporte & Mobilidade",
+  "Equipamentos",
+  "Marketing & Tráfego",
+  "Pró-Labore",
+  "Distribuição de Lucros",
+  "Outros",
+];
+
+export function QuickExpenseModal({
+  open,
+  activeScope,
+  creditCards,
+  isOnline,
+  onClose,
+  onCreated,
+}: QuickExpenseModalProps) {
+  const todayStr = () => new Date().toISOString().slice(0, 10);
+
   const [mode, setMode] = useState<"ai" | "manual">("ai");
   const [rawText, setRawText] = useState("");
   const [aiLoading, setAiLoading] = useState(false);
@@ -35,18 +57,51 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
-  // Campos manuais / editáveis pós-IA
   const [description, setDescription] = useState("");
   const [amount, setAmount] = useState("");
   const [txType, setTxType] = useState<"expense" | "income">("expense");
-  const [category, setCategory] = useState("Alimentação");
-  const [costCenter, setCostCenter] = useState<"PF" | "PJ_ME">("PF");
+  const [costCenter, setCostCenter] = useState<FinanceScope>(activeScope);
+  const [category, setCategory] = useState(activeScope === "PJ_ME" ? "Software & Cloud" : "Alimentação");
+  const [status, setStatus] = useState<"paid" | "pending">("paid");
   const [paymentMethod, setPaymentMethod] = useState("pix");
+  const [creditCardId, setCreditCardId] = useState("");
+  const [installmentTotal, setInstallmentTotal] = useState(1);
   const [isFixed, setIsFixed] = useState(false);
-  const [isDeductibleMe, setIsDeductibleMe] = useState(false);
-  const [occurredOn, setOccurredOn] = useState(() => new Date().toISOString().slice(0, 10));
+  const [isDeductibleMe, setIsDeductibleMe] = useState(activeScope === "PJ_ME");
+  const [occurredOn, setOccurredOn] = useState(todayStr);
+  const [dueDate, setDueDate] = useState(todayStr);
+
+  useEffect(() => {
+    if (!open) return;
+    setCostCenter(activeScope);
+    setCategory(activeScope === "PJ_ME" ? "Software & Cloud" : "Alimentação");
+    setIsDeductibleMe(activeScope === "PJ_ME");
+    setCreditCardId("");
+    setInstallmentTotal(1);
+    setStatus("paid");
+    const td = todayStr();
+    setOccurredOn(td);
+    setDueDate(td);
+    setError("");
+  }, [open, activeScope]);
+
+  const scopedCards = useMemo(
+    () => creditCards.filter((c) => c.scope === costCenter),
+    [creditCards, costCenter],
+  );
 
   if (!open) return null;
+
+  const categories = costCenter === "PJ_ME" ? CATEGORIES_PJ : CATEGORIES_PF;
+  const numericAmount = Number(String(amount).replace(",", ".")) || 0;
+
+  const handleSelectCard = (cid: string) => {
+    setCreditCardId(cid);
+    if (cid) {
+      setPaymentMethod("cartao_credito");
+      setStatus("pending");
+    }
+  };
 
   const handleAnalyzeAI = async () => {
     if (!rawText.trim()) return;
@@ -58,12 +113,13 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
       setDescription(result.description);
       setAmount(String(result.amount));
       setTxType(result.tx_type);
-      setCategory(result.category);
       setCostCenter(result.cost_center);
+      setCategory(result.category);
       setPaymentMethod(result.payment_method);
       setIsFixed(result.is_fixed);
       setIsDeductibleMe(result.is_deductible_me);
       setOccurredOn(result.occurred_on);
+      setDueDate(result.occurred_on);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Não foi possível categorizar agora.");
     } finally {
@@ -73,7 +129,6 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const numericAmount = Number(String(amount).replace(",", "."));
     if (!description.trim() || !(numericAmount > 0)) {
       setError("Informe uma descrição e um valor válido.");
       return;
@@ -81,18 +136,22 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
     setSaving(true);
     setError("");
     try {
-      const payload: Omit<Transaction, "id"> = {
+      const payload: Omit<Transaction, "id"> & { installment_total?: number } = {
         description: description.trim(),
         amount: numericAmount,
         tx_type: txType,
         category,
         subcategory: aiPreview?.subcategory || "",
         cost_center: costCenter,
-        payment_method: paymentMethod,
+        payment_method: creditCardId ? "cartao_credito" : paymentMethod,
         is_fixed: isFixed,
         is_recurring: isFixed,
-        recurrence_day: isFixed ? Number(occurredOn.slice(8, 10)) || 10 : null,
+        recurrence_day: isFixed ? Number((dueDate || occurredOn).slice(8, 10)) || 10 : null,
         is_deductible_me: isDeductibleMe,
+        status,
+        due_date: dueDate || occurredOn,
+        credit_card_id: creditCardId || null,
+        installment_total: txType === "expense" ? installmentTotal : 1,
         source: aiPreview ? "ai_form" : "manual",
         ai_confidence: aiPreview?.confidence ?? null,
         ai_rationale: aiPreview?.rationale || "",
@@ -119,13 +178,16 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md">
-      <div className="aureo-card-solid w-full max-w-xl p-6 text-zinc-100 shadow-2xl">
-        <div className="flex items-center justify-between gap-4 border-b border-white/10 pb-4">
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 p-0 sm:p-4 backdrop-blur-md">
+      <div className="aureo-card-solid w-full max-w-xl max-h-[92dvh] overflow-y-auto p-5 sm:p-6 text-zinc-100 shadow-2xl rounded-b-none sm:rounded-[28px]">
+        <div className="flex items-center justify-between gap-4 border-b border-white/10 pb-3.5">
           <div>
-            <h2 className="text-lg font-semibold tracking-tight text-white">Novo Lançamento Financeiro</h2>
+            <h2 className="text-lg font-semibold tracking-tight text-white">Novo Lançamento</h2>
             <p className="text-xs text-zinc-400">
-              {isOnline ? "Sincronização imediata com PostgreSQL" : "Offline — será salvo no IndexedDB e sincronizado depois"}
+              {isOnline ? "Sincronização imediata · Contexto " : "Offline (IndexedDB) · Contexto "}
+              <strong className={costCenter === "PJ_ME" ? "text-indigo-300" : "text-[#E8FF1F]"}>
+                {costCenter === "PJ_ME" ? "Empresarial PJ" : "Pessoal PF"}
+              </strong>
             </p>
           </div>
           <button
@@ -138,7 +200,6 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
           </button>
         </div>
 
-        {/* Seletor de Modo */}
         <div className="mt-4 grid grid-cols-2 gap-1 rounded-2xl border border-white/10 bg-white/[0.04] p-1">
           <button
             type="button"
@@ -148,7 +209,7 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
             }`}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            <span>Texto Livre · IA Anthropic</span>
+            <span>Texto Livre · IA</span>
           </button>
           <button
             type="button"
@@ -162,11 +223,11 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
         </div>
 
         {mode === "ai" && (
-          <div className="mt-4 space-y-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
+          <div className="mt-4 space-y-2.5 rounded-2xl border border-white/10 bg-white/[0.03] p-3.5">
             <label className="block text-xs font-medium text-zinc-300">
               Descreva como enviaria no WhatsApp:
             </label>
-            <div className="flex gap-2">
+            <div className="flex flex-col gap-2 sm:flex-row">
               <input
                 type="text"
                 value={rawText}
@@ -178,18 +239,17 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
                 type="button"
                 disabled={aiLoading || !rawText.trim()}
                 onClick={handleAnalyzeAI}
-                className="flex items-center gap-1.5 rounded-xl bg-[#E8FF1F] px-4 py-2.5 text-xs font-semibold text-black disabled:opacity-40 cursor-pointer"
+                className="flex items-center justify-center gap-1.5 rounded-xl bg-[#E8FF1F] px-4 py-2.5 text-xs font-semibold text-black disabled:opacity-40 cursor-pointer"
               >
                 <Bot className="h-3.5 w-3.5" />
                 <span>{aiLoading ? "Lendo..." : "Analisar"}</span>
               </button>
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {[
-                "AWS servidor cloud 284,50 credito PJ",
-                "Supermercado 412,90 debito",
-                "Recebi NF-e 420 cliente 5.800 pix PJ",
-              ].map((ex) => (
+              {(costCenter === "PJ_ME"
+                ? ["AWS servidor cloud 284,50 credito PJ", "Recebi NF-e 420 cliente 5.800 pix PJ"]
+                : ["Supermercado 412,90 debito PF", "Consulta médica 350 pix PF"]
+              ).map((ex) => (
                 <button
                   key={ex}
                   type="button"
@@ -204,7 +264,7 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
               <div className="rounded-xl border border-[#E8FF1F]/30 bg-[#E8FF1F]/[0.07] p-3 text-xs">
                 <div className="flex items-center justify-between font-medium text-[#E8FF1F]">
                   <span>Análise Contábil ({aiPreview.engine === "anthropic_claude" ? "Anthropic Claude" : "Motor Local"})</span>
-                  <span className="aureo-mono">{Math.round(aiPreview.confidence * 100)}% confiança</span>
+                  <span className="aureo-mono">{Math.round(aiPreview.confidence * 100)}%</span>
                 </div>
                 <p className="mt-1 text-zinc-300">{aiPreview.rationale}</p>
               </div>
@@ -222,11 +282,13 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="Ex: Aluguel, Cloud AWS, Mercado..."
-                className="w-full rounded-xl border border-white/12 bg-white/[0.04] px-3 py-2 text-sm text-white focus:border-white/40 focus:outline-none"
+                className="w-full rounded-xl border border-white/12 bg-white/[0.04] px-3 py-2 text-sm text-white"
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Valor (R$)</label>
+              <label className="mb-1 block text-xs text-zinc-400">
+                {installmentTotal > 1 ? "Valor Total (R$)" : "Valor (R$)"}
+              </label>
               <input
                 type="number"
                 step="0.01"
@@ -235,7 +297,7 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
                 value={amount}
                 onChange={(e) => setAmount(e.target.value)}
                 placeholder="0,00"
-                className="aureo-mono w-full rounded-xl border border-white/12 bg-white/[0.04] px-3 py-2 text-sm text-white focus:border-white/40 focus:outline-none"
+                className="aureo-mono w-full rounded-xl border border-white/12 bg-white/[0.04] px-3 py-2 text-sm text-white"
               />
             </div>
           </div>
@@ -246,31 +308,36 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
               <select
                 value={txType}
                 onChange={(e) => setTxType(e.target.value as "expense" | "income")}
-                className="w-full rounded-xl border border-white/12 bg-zinc-900 px-3 py-2 text-xs text-white focus:outline-none"
+                className="w-full rounded-xl border border-white/12 bg-zinc-900 px-2.5 py-2 text-xs text-white"
               >
                 <option value="expense">Saída / Despesa</option>
                 <option value="income">Entrada / Receita</option>
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Centro</label>
+              <label className="mb-1 block text-xs text-zinc-400">Contexto</label>
               <select
                 value={costCenter}
-                onChange={(e) => setCostCenter(e.target.value as "PF" | "PJ_ME")}
-                className="w-full rounded-xl border border-white/12 bg-zinc-900 px-3 py-2 text-xs text-white focus:outline-none"
+                onChange={(e) => {
+                  const next = e.target.value as FinanceScope;
+                  setCostCenter(next);
+                  setCreditCardId("");
+                  setIsDeductibleMe(next === "PJ_ME");
+                }}
+                className="w-full rounded-xl border border-white/12 bg-zinc-900 px-2.5 py-2 text-xs text-white"
               >
-                <option value="PF">PF (Pessoal)</option>
-                <option value="PJ_ME">PJ / ME</option>
+                <option value="PF">Pessoal (PF)</option>
+                <option value="PJ_ME">Empresa (PJ)</option>
               </select>
             </div>
             <div>
               <label className="mb-1 block text-xs text-zinc-400">Categoria</label>
               <select
-                value={category}
+                value={categories.includes(category) ? category : "Outros"}
                 onChange={(e) => setCategory(e.target.value)}
-                className="w-full rounded-xl border border-white/12 bg-zinc-900 px-3 py-2 text-xs text-white focus:outline-none"
+                className="w-full rounded-xl border border-white/12 bg-zinc-900 px-2.5 py-2 text-xs text-white"
               >
-                {CATEGORIES.map((c) => (
+                {categories.map((c) => (
                   <option key={c} value={c}>
                     {c}
                   </option>
@@ -278,15 +345,77 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs text-zinc-400">Data</label>
-              <input
-                type="date"
-                value={occurredOn}
-                onChange={(e) => setOccurredOn(e.target.value)}
-                className="aureo-mono w-full rounded-xl border border-white/12 bg-zinc-900 px-3 py-2 text-xs text-white focus:outline-none"
-              />
+              <label className="mb-1 block text-xs text-zinc-400">Status</label>
+              <select
+                value={status}
+                onChange={(e) => setStatus(e.target.value as "paid" | "pending")}
+                className="w-full rounded-xl border border-white/12 bg-zinc-900 px-2.5 py-2 text-xs text-white"
+              >
+                <option value="paid">{txType === "income" ? "Recebido" : "Pago"}</option>
+                <option value="pending">{txType === "income" ? "A Receber" : "A Pagar"}</option>
+              </select>
             </div>
           </div>
+
+          {/* Linha de Fluxo de Caixa: Vencimento + Cartão + Parcelamento */}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 rounded-2xl border border-white/10 bg-white/[0.025] p-3">
+            <div>
+              <label className="mb-1 block text-[11px] text-zinc-400">Vencimento / Data</label>
+              <input
+                type="date"
+                value={dueDate}
+                onChange={(e) => {
+                  setDueDate(e.target.value);
+                  setOccurredOn(e.target.value);
+                }}
+                className="aureo-mono w-full rounded-xl border border-white/12 bg-zinc-900 px-2.5 py-2 text-xs text-white"
+              />
+            </div>
+
+            {txType === "expense" && (
+              <div>
+                <label className="mb-1 flex items-center gap-1 text-[11px] text-zinc-400">
+                  <CreditCard className="h-3 w-3" /> Cartão (opcional)
+                </label>
+                <select
+                  value={creditCardId}
+                  onChange={(e) => handleSelectCard(e.target.value)}
+                  className="w-full rounded-xl border border-white/12 bg-zinc-900 px-2.5 py-2 text-xs text-white"
+                >
+                  <option value="">À vista / Conta</option>
+                  {scopedCards.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {txType === "expense" && (
+              <div className="col-span-2 sm:col-span-1">
+                <label className="mb-1 block text-[11px] text-zinc-400">Parcelas</label>
+                <select
+                  value={installmentTotal}
+                  onChange={(e) => setInstallmentTotal(Number(e.target.value))}
+                  className="aureo-mono w-full rounded-xl border border-white/12 bg-zinc-900 px-2.5 py-2 text-xs text-white"
+                >
+                  <option value={1}>1x (À vista)</option>
+                  {[2, 3, 4, 5, 6, 8, 10, 12, 18, 24].map((n) => (
+                    <option key={n} value={n}>
+                      {n}x parcelas
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          {installmentTotal > 1 && numericAmount > 0 && (
+            <div className="rounded-xl border border-indigo-400/25 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-200 aureo-mono">
+              Projeção automática: {installmentTotal}x de {formatBRL(numericAmount / installmentTotal)}/mês no Fluxo de Caixa
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-zinc-300">
             <label className="flex items-center gap-2 cursor-pointer">
@@ -298,22 +427,24 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
               />
               <span>Despesa fixa / recorrente mensal</span>
             </label>
-            <label className="flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={isDeductibleMe}
-                onChange={(e) => setIsDeductibleMe(e.target.checked)}
-                className="h-4 w-4 rounded border-white/20 accent-[#E8FF1F]"
-              />
-              <span>Despesa operacional dedutível ME</span>
-            </label>
+            {costCenter === "PJ_ME" && (
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={isDeductibleMe}
+                  onChange={(e) => setIsDeductibleMe(e.target.checked)}
+                  className="h-4 w-4 rounded border-white/20 accent-indigo-400"
+                />
+                <span>Dedutível operacional ME</span>
+              </label>
+            )}
           </div>
 
           {error && <p className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</p>}
 
-          <div className="flex items-center justify-between border-t border-white/10 pt-4">
-            <span className="text-xs text-zinc-400">
-              {amount ? `Total: ${formatBRL(Number(amount) || 0)}` : "Preencha os campos acima"}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-3.5">
+            <span className="text-xs text-zinc-400 aureo-mono">
+              {numericAmount > 0 ? formatBRL(numericAmount) : "Preencha os campos"}
             </span>
             <div className="flex items-center gap-2">
               <button
@@ -329,7 +460,7 @@ export function QuickExpenseModal({ open, isOnline, onClose, onCreated }: QuickE
                 className="flex items-center gap-1.5 rounded-xl bg-[#E8FF1F] px-4 py-2 text-xs font-semibold text-black disabled:opacity-50 cursor-pointer"
               >
                 {!isOnline ? <WifiOff className="h-3.5 w-3.5" /> : <Check className="h-3.5 w-3.5" />}
-                <span>{saving ? "Salvando..." : isOnline ? "Salvar no Banco" : "Salvar na Fila Offline"}</span>
+                <span>{saving ? "Salvando..." : isOnline ? "Salvar Lançamento" : "Enfileirar Offline"}</span>
               </button>
             </div>
           </div>

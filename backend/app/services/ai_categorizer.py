@@ -58,16 +58,19 @@ def _local_fallback_categorize(raw_text: str, amount_hint: Optional[float] = Non
         payment_method = "cartao_credito"
     elif "débito" in low or "debito" in low:
         payment_method = "cartao_debito"
-    elif "boleto" in low or "das" in low:
+    elif re.search(r"\b(?:boleto|das)\b", low):
         payment_method = "boleto"
-    elif "ted" in low or "doc" in low:
+    elif re.search(r"\b(?:ted|doc)\b", low):
         payment_method = "ted"
 
-    is_pj = any(k in low for k in [
-        "pj", "me", "empresa", "cliente", "reunião", "reuniao", "aws", "vps", "servidor", "cloud",
-        "software", "saas", "contabil", "contador", "das", "nf-e", "nfe", "escritório", "escritorio",
-        "anthropic", "openai", "hosting", "domínio", "dominio", "comercial", "trabalho"
-    ])
+    pj_word_tokens = (
+        r"\b(?:pj|me|das|aws|vps|saas|nf-?e|cloud|servidor|software|empresa|cliente|"
+        r"reuni[aã]o|contabil|contador|escrit[oó]rio|anthropic|openai|hosting|dom[ií]nio|comercial|trabalho)\b"
+    )
+    has_explicit_pf = bool(re.search(r"\b(?:pf|pessoal)\b", low))
+    is_pj = bool(re.search(pj_word_tokens, low)) and not (
+        has_explicit_pf and not re.search(r"\b(?:pj|me|pj_me)\b", low)
+    )
     cost_center = "PJ_ME" if is_pj else "PF"
 
     category = "Outros"
@@ -83,10 +86,10 @@ def _local_fallback_categorize(raw_text: str, amount_hint: Optional[float] = Non
         else:
             category, subcategory, cost_center = "Faturamento Serviços", "Receita Bruta ME", "PJ_ME"
             rationale = "Entrada de receita operacional vinculada ao faturamento da ME."
-    elif any(k in low for k in ["aws", "vps", "cloud", "servidor", "saas", "anthropic", "cursor", "figma", "github", "hostinger"]):
+    elif re.search(r"\b(?:aws|vps|cloud|servidor|saas|anthropic|cursor|figma|github|hostinger)\b", low):
         category, subcategory, is_fixed, is_deductible = "Software & Cloud", "Infraestrutura Digital", True, True
         rationale = "Despesa tecnológica operacional da ME classificada como dedutível no centro PJ_ME."
-    elif any(k in low for k in ["contador", "contabil", "das", "imposto", "tributo", "inss"]):
+    elif re.search(r"\b(?:contador|contabil|das|imposto|tributo|inss)\b", low):
         category, subcategory, is_fixed, is_deductible = "Contabilidade & Tributos", "Obrigações ME", True, True
         rationale = "Obrigação contábil/fiscal recorrente da ME."
     elif any(k in low for k in ["aluguel", "condomínio", "condominio", "iptu"]):

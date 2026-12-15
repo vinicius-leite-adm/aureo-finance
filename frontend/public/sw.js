@@ -1,5 +1,5 @@
-const CACHE_SHELL = "aureo-shell-v1";
-const CACHE_API = "aureo-api-v1";
+const CACHE_SHELL = "aureo-shell-v2";
+const CACHE_API = "aureo-api-v2";
 const DB_NAME = "aureo-offline-db";
 const DB_VERSION = 1;
 const STORE_OUTBOX = "outbox";
@@ -264,8 +264,14 @@ self.addEventListener("fetch", (event) => {
     const isMutating = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method);
     const bypassQueue =
       url.pathname.startsWith("/api/auth/") ||
+      url.pathname.startsWith("/api/profile/") ||
+      url.pathname.startsWith("/api/accounts") ||
+      url.pathname.startsWith("/api/credit-cards") ||
+      url.pathname.startsWith("/api/budgets") ||
+      url.pathname.startsWith("/api/transactions/transfer-pj-to-pf") ||
+      url.pathname.startsWith("/api/transactions/generate-recurring") ||
       url.pathname.startsWith("/api/sync/batch") ||
-      url.pathname.startsWith("/api/ai/categorize");
+      url.pathname.startsWith("/api/ai/");
     if (isMutating && !bypassQueue) {
       event.respondWith(handleApiMutation(req));
     }
@@ -273,6 +279,19 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (req.method === "GET") {
+    if (req.mode === "navigate") {
+      event.respondWith(
+        fetch(req)
+          .then((res) => {
+            if (res && res.ok) {
+              caches.open(CACHE_SHELL).then((c) => c.put(req, res.clone()));
+            }
+            return res;
+          })
+          .catch(() => caches.match(req).then((c) => c || caches.match("/"))),
+      );
+      return;
+    }
     event.respondWith(
       caches.match(req).then((cached) => {
         const networkFetch = fetch(req)
