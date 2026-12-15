@@ -1,5 +1,5 @@
-const CACHE_SHELL = "aureo-shell-v2";
-const CACHE_API = "aureo-api-v2";
+const CACHE_SHELL = "aureo-shell-v3";
+const CACHE_API = "aureo-api-v3";
 const DB_NAME = "aureo-offline-db";
 const DB_VERSION = 1;
 const STORE_OUTBOX = "outbox";
@@ -257,17 +257,25 @@ self.addEventListener("fetch", (event) => {
   }
 
   if (url.pathname.startsWith("/api/")) {
+    if (url.pathname.startsWith("/api/vault/documents/") && url.pathname.endsWith("/file")) {
+      event.respondWith(fetch(req));
+      return;
+    }
     if (req.method === "GET") {
       event.respondWith(handleApiGet(req));
       return;
     }
     const isMutating = ["POST", "PUT", "PATCH", "DELETE"].includes(req.method);
+    const contentType = req.headers.get("content-type") || "";
     const bypassQueue =
+      contentType.includes("multipart/form-data") ||
       url.pathname.startsWith("/api/auth/") ||
       url.pathname.startsWith("/api/profile/") ||
       url.pathname.startsWith("/api/accounts") ||
       url.pathname.startsWith("/api/credit-cards") ||
       url.pathname.startsWith("/api/budgets") ||
+      url.pathname.startsWith("/api/vault/") ||
+      url.pathname.startsWith("/api/imports/") ||
       url.pathname.startsWith("/api/transactions/transfer-pj-to-pf") ||
       url.pathname.startsWith("/api/transactions/generate-recurring") ||
       url.pathname.startsWith("/api/sync/batch") ||

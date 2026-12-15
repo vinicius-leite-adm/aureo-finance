@@ -20,16 +20,107 @@ export function formatBRLCompact(value: number): string {
   return formatBRL(value, 0);
 }
 
-export function formatDateBR(isoDate: string): string {
+export function formatDateBR(isoDate?: string | null): string {
   if (!isoDate) return "";
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(isoDate);
-  if (!m) return isoDate;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(isoDate));
+  if (!m) return String(isoDate);
   return `${m[3]}/${m[2]}/${m[1]}`;
 }
 
 export function formatPct(value: number, decimals = 1): string {
-  return `${value.toLocaleString("pt-BR", {
+  const num = Number.isFinite(value) ? value : 0;
+  return `${num.toLocaleString("pt-BR", {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,
   })}%`;
+}
+
+export function formatMonthLabel(ym?: string | null, full = false): string {
+  if (!ym || !/^\d{4}-\d{2}$/.test(ym)) return ym || "";
+  const [yrStr, moStr] = ym.split("-");
+  const yr = Number(yrStr);
+  const mo = Number(moStr) - 1;
+  const shortMonths = ["Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"];
+  const fullMonths = [
+    "Janeiro",
+    "Fevereiro",
+    "Março",
+    "Abril",
+    "Maio",
+    "Junho",
+    "Julho",
+    "Agosto",
+    "Setembro",
+    "Outubro",
+    "Novembro",
+    "Dezembro",
+  ];
+  const label = (full ? fullMonths[mo] : shortMonths[mo]) || moStr;
+  return `${label}${full ? " de " : "/"}${yr}`;
+}
+
+export function formatAccountType(accType: string): string {
+  const map: Record<string, string> = {
+    checking: "Conta Corrente",
+    savings: "Reserva / Poupança",
+    stocks: "Ações & FIIs",
+    crypto: "Criptoativos",
+    pj_me: "Conta PJ / ME",
+  };
+  return map[accType] || accType;
+}
+
+export function formatPaymentMethod(method?: string | null): string {
+  const map: Record<string, string> = {
+    pix: "Pix",
+    cartao_credito: "Cartão de Crédito",
+    cartao_debito: "Cartão de Débito",
+    boleto: "Boleto",
+    transferencia: "Transferência / TED",
+    dinheiro: "Dinheiro",
+    debito_automatico: "Débito Automático",
+  };
+  if (!method) return "Pix";
+  return map[method] || method.replace(/_/g, " ").replace(/\b\w/g, (l) => l.toUpperCase());
+}
+
+export function formatSourceLabel(source?: string | null): string {
+  const map: Record<string, string> = {
+    manual: "Manual",
+    whatsapp: "WhatsApp IA",
+    n8n: "Automação n8n",
+    ai_form: "Categorização IA",
+    import: "Importação",
+    ofx_import: "Extrato OFX/CSV",
+  };
+  if (!source) return "Manual";
+  return map[source] || source;
+}
+
+export function formatDocType(docType?: string | null): string {
+  const map: Record<string, string> = {
+    nfse: "Nota Fiscal (NFS-e / NF-e)",
+    das: "Guia DAS / Imposto",
+    comprovante: "Comprovante",
+    contrato: "Contrato",
+    recibo: "Recibo",
+    garantia: "Garantia / Apólice",
+    irpf: "IRPF / Informe",
+    extrato: "Extrato Bancário",
+    outro: "Outro Documento",
+  };
+  if (!docType) return "Comprovante";
+  return map[docType] || docType;
+}
+
+export function formatFileSize(bytes?: number | null): string {
+  const b = Number(bytes || 0);
+  if (b <= 0) return "";
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${Math.round(b / 1024)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1).replace(".", ",")} MB`;
+}
+
+export function maskMoney(formatted: string, hideValues: boolean): string {
+  return hideValues ? "R$ •••••" : formatted;
 }

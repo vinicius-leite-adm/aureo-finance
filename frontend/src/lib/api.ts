@@ -4,14 +4,19 @@ import type {
   CategoryBudgetItem,
   CreditCardItem,
   DashboardPayload,
+  EmergencyMode,
   FatorRAnalysis,
   FinanceScope,
+  GoalContribution,
   GoalItem,
   MeMonthlyRecord,
   ProjectionAnalysis,
+  StatementImportRow,
+  StatementParseResult,
   Transaction,
   UserProfile,
   VaultDocument,
+  VaultFolder,
 } from "../types/finance";
 import {
   clearDashboardSnapshots,
@@ -46,7 +51,8 @@ export function makeMutationId(prefix = "mut"): string {
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getToken();
   const headers = new Headers(init.headers || {});
-  if (!headers.has("Content-Type") && init.body) {
+  const isFormData = typeof FormData !== "undefined" && init.body instanceof FormData;
+  if (!isFormData && !headers.has("Content-Type") && init.body) {
     headers.set("Content-Type", "application/json");
   }
   if (token && !headers.has("Authorization")) {
@@ -90,19 +96,29 @@ export async function updateCredentials(payload: {
   return res;
 }
 
-export async function updateProfileSettings(payload: Partial<{
-  name: string;
-  company_name: string;
-  cnpj: string;
-  monthly_income_target: number;
-  pj_monthly_revenue_target: number;
-  emergency_months_pf: number;
-  emergency_months_pj: number;
-}>) {
+export async function updateProfileSettings(
+  payload: Partial<{
+    name: string;
+    company_name: string;
+    cnpj: string;
+    monthly_income_target: number;
+    pj_monthly_revenue_target: number;
+    emergency_months_pf: number;
+    emergency_months_pj: number;
+    emergency_mode_pf: EmergencyMode;
+    emergency_mode_pj: EmergencyMode;
+    include_pro_labore_in_runway: boolean;
+    is_demo_mode: boolean;
+  }>,
+) {
   return apiFetch<{ user: UserProfile }>("/api/profile/settings", {
     method: "PATCH",
     body: JSON.stringify(payload),
   });
+}
+
+export async function exportProfileBackup(): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>("/api/profile/export");
 }
 
 export async function resetSampleData(confirmText: string) {
@@ -166,17 +182,20 @@ export async function mutateWithOfflineQueue<T>(
       return { queued: true, client_mutation_id };
     }
     return { queued: false, response: res, client_mutation_id };
-  } catch {
-    await enqueueMutation({
-      client_mutation_id,
-      method,
-      path,
-      entity_type: entityType,
-      payload: bodyPayload,
-      auth_header: token ? `Bearer ${token}` : "",
-      created_at: new Date().toISOString(),
-    });
-    return { queued: true, client_mutation_id };
+  } catch (err) {
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      await enqueueMutation({
+        client_mutation_id,
+        method,
+        path,
+        entity_type: entityType,
+        payload: bodyPayload,
+        auth_header: token ? `Bearer ${token}` : "",
+        created_at: new Date().toISOString(),
+      });
+      return { queued: true, client_mutation_id };
+    }
+    throw err;
   }
 }
 
@@ -247,15 +266,23 @@ export async function createTransaction(
   );
 }
 
-export async function updateTransaction(id: string, patch: Partial<Transaction>) {
-  return apiFetch<{ transaction: Transaction }>(`/api/transactions/${id}`, {
+export async function updateTransaction(
+  id: string,
+  patch: Partial<Transaction> & { apply_to_series?: boolean },
+) {
+  return apiFetch<{ transaction: Transaction; series_updated?: number }>(`/api/transactions/${id}`, {
     method: "PATCH",
     body: JSON.stringify(patch),
   });
 }
 
-export async function deleteTransaction(id: string) {
-  return mutateWithOfflineQueue("DELETE", `/api/transactions/${id}`, "transaction", { id });
+export async function deleteTransaction(id: string, cascadeTransfer = true) {
+  return mutateWithOfflineQueue(
+    "DELETE",
+    `/api/transactions/${id}?cascade_transfer=${cascadeTransfer ? "true" : "false"}`,
+    "transaction",
+    { id },
+  );
 }
 
 export async function transferPjToPf(payload: {
@@ -264,7 +291,7 @@ export async function transferPjToPf(payload: {
   occurred_on?: string;
   notes?: string;
 }) {
-  return apiFetch<{ ok: boolean; pj_transaction: Transaction; pf_transaction: Transaction }>(
+  return apiFetch<{ ok: boolean; transfer_group_id?: string; pj_transaction: Transaction; pf_transaction: Transaction }>(
     "/api/transactions/transfer-pj-to-pf",
     {
       method: "POST",
@@ -291,7 +318,7 @@ export async function createAccount(payload: Omit<Account, "id">) {
   });
 }
 
-export async function updateAccount(id: string, patch: Partial<Account>) {
+export async function updateAccount(id: string, patch: Partial<Account> & { adjustment_reason?: string }) {
   return apiFetch<{ account: Account }>(`/api/accounts/${id}`, {
     method: "PATCH",
     body: JSON.stringify(patch),
@@ -313,12 +340,22 @@ export async function deleteCreditCard(id: string) {
   return apiFetch<{ deleted: boolean }>(`/api/credit-cards/${id}`, { method: "DELETE" });
 }
 
-export async function payCardStatement(cardId: string, month: string) {
-  return apiFetch<{ paid_count: number; paid_amount: number; month: string }>(
+export async function payCardStatement(cardId: string, month: string, amount?: number, accountId?: string) {
+  return apiFetch<{ paid_count: number; paid_amount: number; remaining_amount?: number; month: string }>(
     `/api/credit-cards/${cardId}/pay-statement`,
     {
       method: "POST",
-      body: JSON.stringify({ month }),
+      body: JSON.stringify({ month, ...(amount && amount > 0 ? { amount } : {}), ...(accountId ? { account_id: accountId } : {}) }),
+    },
+  );
+}
+
+export async function refundCardStatement(cardId: string, month: string, accountId?: string) {
+  return apiFetch<{ refunded_count: number; refunded_amount: number; month: string }>(
+    `/api/credit-cards/${cardId}/refund-statement`,
+    {
+      method: "POST",
+      body: JSON.stringify({ month, ...(accountId ? { account_id: accountId } : {}) }),
     },
   );
 }
@@ -347,6 +384,16 @@ export async function updateGoal(id: string, patch: Partial<GoalItem>) {
   return mutateWithOfflineQueue<{ goal: GoalItem }>("PATCH", `/api/goals/${id}`, "goal", { id, ...patch });
 }
 
+export async function contributeGoal(
+  goalId: string,
+  payload: { amount: number; entry_type: "transfer" | "external"; account_id?: string | null; occurred_on?: string; notes?: string },
+) {
+  return apiFetch<{ goal: GoalItem; contribution: GoalContribution }>(`/api/goals/${goalId}/contribute`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function deleteGoal(id: string) {
   return apiFetch<{ deleted: boolean }>(`/api/goals/${id}`, { method: "DELETE" });
 }
@@ -367,6 +414,42 @@ export async function fetchProjection(params: {
   return apiFetch<ProjectionAnalysis>(`/api/analytics/projection?${qs.toString()}`);
 }
 
+export async function fetchVaultFolders(scope?: FinanceScope) {
+  const qs = scope ? `?scope=${scope}` : "";
+  return apiFetch<{ items: VaultFolder[] }>(`/api/vault/folders${qs}`);
+}
+
+export async function createVaultFolder(payload: {
+  scope: FinanceScope;
+  name: string;
+  description?: string;
+  badge_tag?: string;
+  art_preset?: string;
+  custom_colors?: string;
+  art_style?: "marble" | "streak";
+  seed?: number;
+  label_placement?: "bottom-left" | "top-left" | "top-right";
+}) {
+  return apiFetch<{ folder: VaultFolder }>("/api/vault/folders", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateVaultFolder(
+  id: string,
+  patch: Partial<Omit<VaultFolder, "id" | "scope" | "slug" | "doc_count">>,
+) {
+  return apiFetch<{ folder: VaultFolder }>(`/api/vault/folders/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteVaultFolder(id: string) {
+  return apiFetch<{ deleted: boolean }>(`/api/vault/folders/${id}`, { method: "DELETE" });
+}
+
 export async function createVaultDoc(doc: Omit<VaultDocument, "id">) {
   return mutateWithOfflineQueue<{ document: VaultDocument }>(
     "POST",
@@ -376,8 +459,56 @@ export async function createVaultDoc(doc: Omit<VaultDocument, "id">) {
   );
 }
 
+export async function uploadVaultDoc(formData: FormData) {
+  return apiFetch<{ document: VaultDocument }>("/api/vault/documents/upload", {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export async function fetchVaultDocBlob(
+  docId: string,
+  download = false,
+): Promise<{ blob: Blob; url: string; mimeType: string; fileName: string }> {
+  const token = getToken();
+  const headers = new Headers();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const resp = await fetch(`/api/vault/documents/${docId}/file${download ? "?download=true" : ""}`, { headers });
+  if (!resp.ok) {
+    const err = await resp.json().catch(() => ({}));
+    throw new Error(err.detail || `Erro ao carregar anexo (${resp.status})`);
+  }
+  const blob = await resp.blob();
+  const disp = resp.headers.get("Content-Disposition") || "";
+  const match = /filename="([^"]+)"/.exec(disp);
+  const fileName = match ? match[1] : `documento-${docId}`;
+  const url = URL.createObjectURL(blob);
+  return { blob, url, mimeType: blob.type || "application/octet-stream", fileName };
+}
+
 export async function deleteVaultDoc(id: string) {
   return apiFetch<{ deleted: boolean }>(`/api/vault/documents/${id}`, { method: "DELETE" });
+}
+
+export async function parseStatementFile(file: File, scope: FinanceScope): Promise<StatementParseResult> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("scope", scope);
+  return apiFetch<StatementParseResult>("/api/imports/parse", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export async function commitStatementImport(payload: {
+  account_id?: string | null;
+  scope: FinanceScope;
+  rows: StatementImportRow[];
+}) {
+  return apiFetch<{ imported_count: number; skipped_duplicates: number }>("/api/imports/commit", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function simulateWhatsAppWebhook(rawText: string) {

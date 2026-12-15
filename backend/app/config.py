@@ -25,6 +25,10 @@ CORS_ORIGINS: list[str] = [
 ALLOW_PUBLIC_REGISTRATION: bool = os.getenv("ALLOW_PUBLIC_REGISTRATION", "false").strip().lower() == "true"
 ALLOW_DEMO_SHORTCUT: bool = os.getenv("ALLOW_DEMO_SHORTCUT", "false").strip().lower() == "true"
 
+VAULT_STORAGE_DIR: Path = Path(os.getenv("VAULT_STORAGE_DIR", str(DATA_DIR / "vault")))
+VAULT_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+MAX_UPLOAD_BYTES: int = 15 * 1024 * 1024
+
 FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"
 FRONTEND_PUBLIC_DIR = BASE_DIR.parent / "frontend" / "public"
 STATIC_FALLBACK_DIR = BASE_DIR / "static"

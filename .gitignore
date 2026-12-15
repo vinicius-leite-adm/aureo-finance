@@ -3,6 +3,8 @@
 !.env.example
 backend/data/*.db
 backend/data/*.db-*
+backend/data/vault/
+backend/storage/
 **/__pycache__/
 *.pyc
 frontend/node_modules/

@@ -1,27 +1,53 @@
 import React, { useEffect, useState } from "react";
-import { Building2, KeyRound, LogOut, Plus, ShieldAlert, Trash2, User, Wallet, X } from "lucide-react";
+import {
+  Bot,
+  Building2,
+  Download,
+  KeyRound,
+  LogOut,
+  MessageSquareCode,
+  Plus,
+  ShieldAlert,
+  Sliders,
+  Trash2,
+  User,
+  Wallet,
+  X,
+} from "lucide-react";
 import {
   createAccount,
   deleteAccount,
+  exportProfileBackup,
   listAccounts,
   resetSampleData,
+  simulateWhatsAppWebhook,
   updateAccount,
   updateCredentials,
   updateProfileSettings,
 } from "../../lib/api";
-import { formatBRL } from "../../lib/format";
-import type { Account, FinanceScope, UserProfile } from "../../types/finance";
+import { formatAccountType, formatBRL, formatDateBR } from "../../lib/format";
+import type { Account, AccountAdjustment, EmergencyMode, FinanceScope, UserProfile } from "../../types/finance";
 
 interface SettingsModalProps {
   open: boolean;
+  initialTab?: "security" | "accounts" | "preferences" | "data";
   user: UserProfile;
+  accountAdjustments?: AccountAdjustment[];
   onClose: () => void;
   onUpdated: () => void;
   onLogout: () => void;
 }
 
-export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: SettingsModalProps) {
-  const [tab, setTab] = useState<"security" | "accounts" | "data">("security");
+export function SettingsModal({
+  open,
+  initialTab = "security",
+  user,
+  accountAdjustments = [],
+  onClose,
+  onUpdated,
+  onLogout,
+}: SettingsModalProps) {
+  const [tab, setTab] = useState<"security" | "accounts" | "preferences" | "data">(initialTab);
 
   // Segurança & Login
   const [name, setName] = useState(user.name);
@@ -34,19 +60,31 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
   const [secErr, setSecErr] = useState("");
   const [secSaving, setSecSaving] = useState(false);
 
-  // Contas & Metas de Reserva
+  // Contas & Ajustes
   const [accounts, setAccounts] = useState<Account[]>([]);
-  const [pfIncomeTarget, setPfIncomeTarget] = useState(String(user.monthly_income_target));
-  const [pjRevTarget, setPjRevTarget] = useState(String(user.pj_monthly_revenue_target || 22000));
-  const [emergPfMonths, setEmergPfMonths] = useState(String(user.emergency_months_pf || 6));
-  const [emergPjMonths, setEmergPjMonths] = useState(String(user.emergency_months_pj || 4));
+  const [adjustingAcc, setAdjustingAcc] = useState<Account | null>(null);
+  const [adjBalance, setAdjBalance] = useState("");
+  const [adjReason, setAdjReason] = useState("Conferência de extrato");
   const [accScope, setAccScope] = useState<FinanceScope>("PF");
   const [accName, setAccName] = useState("");
   const [accType, setAccType] = useState<Account["account_type"]>("checking");
   const [accBalance, setAccBalance] = useState("");
-  const [accMsg, setAccMsg] = useState("");
 
-  // Dados & Reset
+  // Preferências & Parâmetros
+  const [pfIncomeTarget, setPfIncomeTarget] = useState(String(user.monthly_income_target));
+  const [pjRevTarget, setPjRevTarget] = useState(String(user.pj_monthly_revenue_target || 22000));
+  const [emergPfMonths, setEmergPfMonths] = useState(String(user.emergency_months_pf || 6));
+  const [emergPjMonths, setEmergPjMonths] = useState(String(user.emergency_months_pj || 4));
+  const [emergModePf, setEmergModePf] = useState<EmergencyMode>(user.emergency_mode_pf || "months");
+  const [emergModePj, setEmergModePj] = useState<EmergencyMode>(user.emergency_mode_pj || "months");
+  const [includeProLabore, setIncludeProLabore] = useState(user.include_pro_labore_in_runway !== false);
+  const [prefMsg, setPrefMsg] = useState("");
+
+  // Dados, Exportação & Simulador n8n
+  const [waMessage, setWaMessage] = useState("Almoço cliente café reuniões 136,40 pix PJ");
+  const [waLoading, setWaLoading] = useState(false);
+  const [waReply, setWaReply] = useState("");
+  const [exporting, setExporting] = useState(false);
   const [resetText, setResetText] = useState("");
   const [resetMsg, setResetMsg] = useState("");
   const [resetErr, setResetErr] = useState("");
@@ -54,6 +92,7 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
 
   useEffect(() => {
     if (!open) return;
+    setTab(initialTab);
     setName(user.name);
     setCompanyName(user.company_name);
     setCnpj(user.cnpj);
@@ -62,10 +101,14 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
     setPjRevTarget(String(user.pj_monthly_revenue_target || 22000));
     setEmergPfMonths(String(user.emergency_months_pf || 6));
     setEmergPjMonths(String(user.emergency_months_pj || 4));
+    setEmergModePf(user.emergency_mode_pf || "months");
+    setEmergModePj(user.emergency_mode_pj || "months");
+    setIncludeProLabore(user.include_pro_labore_in_runway !== false);
+    setAdjustingAcc(null);
     listAccounts()
       .then((res) => setAccounts(res.items || []))
       .catch(() => undefined);
-  }, [open, user]);
+  }, [open, initialTab, user]);
 
   if (!open) return null;
 
@@ -96,14 +139,17 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
 
   const handleSaveTargets = async (e: React.FormEvent) => {
     e.preventDefault();
-    setAccMsg("");
+    setPrefMsg("");
     await updateProfileSettings({
       monthly_income_target: Number(pfIncomeTarget) || 0,
       pj_monthly_revenue_target: Number(pjRevTarget) || 0,
       emergency_months_pf: Math.max(1, Math.min(36, Number(emergPfMonths) || 6)),
       emergency_months_pj: Math.max(1, Math.min(36, Number(emergPjMonths) || 4)),
+      emergency_mode_pf: emergModePf,
+      emergency_mode_pj: emergModePj,
+      include_pro_labore_in_runway: includeProLabore,
     });
-    setAccMsg("Metas de renda e reserva atualizadas.");
+    setPrefMsg("Preferências PF & PJ atualizadas com sucesso.");
     onUpdated();
   };
 
@@ -124,10 +170,16 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
     onUpdated();
   };
 
-  const handleUpdateBalance = async (acc: Account, newBalance: string) => {
-    const val = Number(newBalance);
+  const handleCommitAdjust = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustingAcc) return;
+    const val = Number(adjBalance.replace(",", "."));
     if (!Number.isFinite(val)) return;
-    await updateAccount(acc.id, { balance: val });
+    await updateAccount(adjustingAcc.id, {
+      balance: val,
+      adjustment_reason: adjReason.trim() || "Ajuste manual",
+    });
+    setAdjustingAcc(null);
     const res = await listAccounts();
     setAccounts(res.items || []);
     onUpdated();
@@ -140,6 +192,37 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
     onUpdated();
   };
 
+  const handleExportJson = async () => {
+    setExporting(true);
+    try {
+      const data = await exportProfileBackup();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `aureo-finance-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleSimulateWebhook = async () => {
+    if (!waMessage.trim()) return;
+    setWaLoading(true);
+    setWaReply("");
+    try {
+      const res = await simulateWhatsAppWebhook(waMessage.trim());
+      setWaReply(res.whatsapp_reply);
+      onUpdated();
+    } catch (err) {
+      setWaReply(err instanceof Error ? err.message : "Erro ao acionar simulador WhatsApp/IA.");
+    } finally {
+      setWaLoading(false);
+    }
+  };
+
   const handleResetAll = async (e: React.FormEvent) => {
     e.preventDefault();
     setResetErr("");
@@ -148,7 +231,7 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
     try {
       await resetSampleData(resetText);
       setResetText("");
-      setResetMsg("Dados de exemplo apagados. Suas contas PF e PJ foram zeradas para uso real!");
+      setResetMsg("Dados de exemplo apagados. Suas contas PF e PJ estão zeradas e prontas para uso real.");
       onUpdated();
     } catch (err) {
       setResetErr(err instanceof Error ? err.message : "Erro ao limpar dados.");
@@ -163,7 +246,9 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
         <div className="flex items-center justify-between gap-4 border-b border-white/10 pb-4">
           <div>
             <h2 className="text-lg font-semibold text-white">Configurações & Conta</h2>
-            <p className="text-xs text-zinc-400 truncate">{user.email} · {user.company_name}</p>
+            <p className="text-xs text-zinc-400 truncate">
+              {user.email} · {user.company_name}
+            </p>
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -178,19 +263,20 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
               type="button"
               onClick={onClose}
               aria-label="Fechar configurações"
-              className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-zinc-400 hover:text-white cursor-pointer"
+              className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-zinc-400 hover:text-white cursor-pointer"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        {/* Sub-abas */}
-        <div className="mt-4 grid grid-cols-3 gap-1 rounded-2xl border border-white/10 bg-white/[0.04] p-1">
+        {/* 4 Sub-abas */}
+        <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-1 rounded-2xl border border-white/10 bg-white/[0.04] p-1">
           {[
-            { id: "security", label: "Login & Senha", icon: KeyRound },
-            { id: "accounts", label: "Contas & Metas", icon: Wallet },
-            { id: "data", label: "Dados & API", icon: ShieldAlert },
+            { id: "security", label: "Login & Perfil", icon: KeyRound },
+            { id: "accounts", label: "Contas", icon: Wallet },
+            { id: "preferences", label: "Reserva & Metas", icon: Sliders },
+            { id: "data", label: "Dados & n8n", icon: ShieldAlert },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -199,11 +285,11 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
                 key={item.id}
                 type="button"
                 onClick={() => setTab(item.id as typeof tab)}
-                className={`flex items-center justify-center gap-1.5 rounded-xl py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                className={`flex items-center justify-center gap-1.5 rounded-xl py-2 px-2 text-xs font-semibold transition-colors cursor-pointer ${
                   active ? "bg-white text-black" : "text-zinc-400 hover:text-white"
                 }`}
               >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon className="h-3.5 w-3.5 shrink-0" />
                 <span className="truncate">{item.label}</span>
               </button>
             );
@@ -214,8 +300,7 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
         {tab === "security" && (
           <form onSubmit={handleSaveCredentials} className="mt-5 space-y-4">
             <div className="rounded-2xl border border-[#E8FF1F]/25 bg-[#E8FF1F]/[0.05] p-3.5 text-xs text-zinc-300">
-              Defina aqui o <strong>seu e-mail e senha definitivos</strong> para proteger o acesso ao subdomínio{" "}
-              <code className="aureo-mono text-[#E8FF1F]">vinileite.vexacode.com.br</code>. O cadastro público já está bloqueado.
+              Proteção privada ativa para <code className="aureo-mono text-[#E8FF1F]">vinileite.vexacode.com.br</code>. O cadastro público está desabilitado.
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -299,64 +384,49 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
           </form>
         )}
 
-        {/* Aba 2: Contas Reais & Parâmetros */}
+        {/* Aba 2: Contas Reais & Log de Ajustes */}
         {tab === "accounts" && (
           <div className="mt-5 space-y-5">
-            <form onSubmit={handleSaveTargets} className="rounded-2xl border border-white/10 bg-white/[0.03] p-4 space-y-3">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                Parâmetros PF & PJ
-              </h3>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">Renda Base PF (R$)</label>
-                  <input
-                    type="number"
-                    value={pfIncomeTarget}
-                    onChange={(e) => setPfIncomeTarget(e.target.value)}
-                    className="aureo-mono w-full rounded-xl border border-white/12 bg-black/50 px-3 py-2 text-xs text-white"
-                  />
+            {adjustingAcc && (
+              <form onSubmit={handleCommitAdjust} className="rounded-2xl border border-[#E8FF1F]/35 bg-[#E8FF1F]/[0.06] p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-white">Ajustar saldo · {adjustingAcc.name}</span>
+                  <button type="button" onClick={() => setAdjustingAcc(null)} className="text-xs text-zinc-400 hover:text-white cursor-pointer">
+                    Cancelar
+                  </button>
                 </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">Meta Fat. PJ (R$)</label>
-                  <input
-                    type="number"
-                    value={pjRevTarget}
-                    onChange={(e) => setPjRevTarget(e.target.value)}
-                    className="aureo-mono w-full rounded-xl border border-white/12 bg-black/50 px-3 py-2 text-xs text-white"
-                  />
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">Novo Saldo (R$)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      required
+                      value={adjBalance}
+                      onChange={(e) => setAdjBalance(e.target.value)}
+                      className="aureo-mono w-full rounded-xl border border-white/15 bg-black/60 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-zinc-400">Motivo / Auditoria</label>
+                    <input
+                      type="text"
+                      required
+                      value={adjReason}
+                      onChange={(e) => setAdjReason(e.target.value)}
+                      placeholder="Ex: Rendimento CDB, conciliação"
+                      className="w-full rounded-xl border border-white/15 bg-black/60 px-3 py-2 text-xs text-white"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">Reserva PF (meses)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={36}
-                    value={emergPfMonths}
-                    onChange={(e) => setEmergPfMonths(e.target.value)}
-                    className="aureo-mono w-full rounded-xl border border-white/12 bg-black/50 px-3 py-2 text-xs text-white"
-                  />
+                <div className="flex justify-end">
+                  <button type="submit" className="rounded-xl bg-[#E8FF1F] px-4 py-1.5 text-xs font-semibold text-black cursor-pointer">
+                    Gravar Ajuste
+                  </button>
                 </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-zinc-400">Runway PJ (meses)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={36}
-                    value={emergPjMonths}
-                    onChange={(e) => setEmergPjMonths(e.target.value)}
-                    className="aureo-mono w-full rounded-xl border border-white/12 bg-black/50 px-3 py-2 text-xs text-white"
-                  />
-                </div>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs text-emerald-300">{accMsg}</span>
-                <button type="submit" className="rounded-xl bg-white px-4 py-1.5 text-xs font-semibold text-black cursor-pointer">
-                  Salvar Parâmetros
-                </button>
-              </div>
-            </form>
+              </form>
+            )}
 
-            {/* Lista de Contas */}
             <div className="space-y-2.5">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                 Minhas Contas & Corretoras (PF e PJ)
@@ -376,18 +446,19 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
                     </span>
                     <div className="min-w-0">
                       <div className="text-xs font-medium text-white truncate">{acc.name}</div>
-                      <div className="text-[10px] text-zinc-500">{acc.account_type}</div>
+                      <div className="text-[10px] text-zinc-400">{formatAccountType(acc.account_type)}</div>
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="aureo-mono text-xs text-zinc-300">{formatBRL(acc.balance)}</span>
+                    <span className="aureo-mono text-xs text-zinc-200">{formatBRL(acc.balance)}</span>
                     <button
                       type="button"
                       onClick={() => {
-                        const next = window.prompt(`Novo saldo para "${acc.name}" (R$):`, String(acc.balance));
-                        if (next !== null) void handleUpdateBalance(acc, next);
+                        setAdjustingAcc(acc);
+                        setAdjBalance(String(acc.balance));
+                        setAdjReason("Conferência de extrato");
                       }}
-                      className="rounded-lg border border-white/12 bg-white/5 px-2 py-1 text-[10px] text-zinc-200 hover:bg-white/10 cursor-pointer"
+                      className="rounded-lg border border-white/12 bg-white/5 px-2.5 py-1 text-[10px] text-zinc-200 hover:bg-white/10 cursor-pointer"
                     >
                       Ajustar Saldo
                     </button>
@@ -428,8 +499,8 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
                   <option value="checking">Conta Corrente</option>
                   <option value="savings">Reserva / CDB</option>
                   <option value="pj_me">Conta PJ / ME</option>
-                  <option value="stocks">Ações & ETFs</option>
-                  <option value="crypto">Cripto</option>
+                  <option value="stocks">Ações & FIIs</option>
+                  <option value="crypto">Criptoativos</option>
                 </select>
                 <div className="flex gap-2">
                   <input
@@ -449,42 +520,194 @@ export function SettingsModal({ open, user, onClose, onUpdated, onLogout }: Sett
                 </div>
               </form>
             </div>
+
+            {accountAdjustments.length > 0 && (
+              <div className="space-y-2 border-t border-white/10 pt-3">
+                <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                  Histórico de Ajustes Manuais
+                </h4>
+                <div className="max-h-36 overflow-y-auto space-y-1.5 text-[11px]">
+                  {accountAdjustments.map((adj) => (
+                    <div key={adj.id} className="flex items-center justify-between gap-2 rounded-xl bg-black/30 px-3 py-1.5 text-zinc-400">
+                      <span className="truncate">{adj.reason} · {formatDateBR(adj.created_at)}</span>
+                      <span className={`aureo-mono shrink-0 ${adj.delta >= 0 ? "text-emerald-300" : "text-rose-300"}`}>
+                        {adj.delta >= 0 ? "+" : ""}{formatBRL(adj.delta)} → {formatBRL(adj.new_balance)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
-        {/* Aba 3: Dados & Reset */}
+        {/* Aba 3: Preferências & Regras de Reserva */}
+        {tab === "preferences" && (
+          <form onSubmit={handleSaveTargets} className="mt-5 space-y-4">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">Renda Base PF (R$)</label>
+                <input
+                  type="number"
+                  value={pfIncomeTarget}
+                  onChange={(e) => setPfIncomeTarget(e.target.value)}
+                  className="aureo-mono w-full rounded-xl border border-white/12 bg-black/50 px-3 py-2 text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">Meta Fat. PJ (R$)</label>
+                <input
+                  type="number"
+                  value={pjRevTarget}
+                  onChange={(e) => setPjRevTarget(e.target.value)}
+                  className="aureo-mono w-full rounded-xl border border-white/12 bg-black/50 px-3 py-2 text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">Reserva PF (meses)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={36}
+                  value={emergPfMonths}
+                  onChange={(e) => setEmergPfMonths(e.target.value)}
+                  className="aureo-mono w-full rounded-xl border border-white/12 bg-black/50 px-3 py-2 text-xs text-white"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">Runway PJ (meses)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={36}
+                  value={emergPjMonths}
+                  onChange={(e) => setEmergPjMonths(e.target.value)}
+                  className="aureo-mono w-full rounded-xl border border-white/12 bg-black/50 px-3 py-2 text-xs text-white"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 rounded-2xl border border-white/10 bg-white/[0.02] p-4">
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">Modo do Alvo Reserva PF</label>
+                <select
+                  value={emergModePf}
+                  onChange={(e) => setEmergModePf(e.target.value as EmergencyMode)}
+                  className="w-full rounded-xl border border-white/12 bg-zinc-900 px-3 py-2 text-xs text-white"
+                >
+                  <option value="months">Automático (Meses × Custo Essencial)</option>
+                  <option value="manual">Valor Fixo Manual da Meta</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-zinc-400">Modo do Alvo Runway PJ</label>
+                <select
+                  value={emergModePj}
+                  onChange={(e) => setEmergModePj(e.target.value as EmergencyMode)}
+                  className="w-full rounded-xl border border-white/12 bg-zinc-900 px-3 py-2 text-xs text-white"
+                >
+                  <option value="months">Automático (Meses × Custo Fixo PJ)</option>
+                  <option value="manual">Valor Fixo Manual da Meta</option>
+                </select>
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2.5 rounded-2xl border border-white/10 bg-white/[0.02] p-3.5 text-xs text-zinc-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={includeProLabore}
+                onChange={(e) => setIncludeProLabore(e.target.checked)}
+                className="h-4 w-4 accent-indigo-400"
+              />
+              <span>Incluir Pró-Labore e encargos nos custos operacionais do Runway PJ</span>
+            </label>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-emerald-300">{prefMsg}</span>
+              <button type="submit" className="rounded-xl bg-[#E8FF1F] px-5 py-2 text-xs font-semibold text-black cursor-pointer">
+                Salvar Preferências
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Aba 4: Integrações, Simulador WhatsApp/n8n, Exportação & Reset */}
         {tab === "data" && (
           <div className="mt-5 space-y-5">
-            <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4 space-y-2 text-xs text-zinc-300">
+            <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4 space-y-3 text-xs text-zinc-300">
               <div className="flex items-center gap-2 font-semibold text-white">
-                <Building2 className="h-4 w-4 text-indigo-300" />
-                <span>Webhook n8n & WhatsApp IA</span>
+                <MessageSquareCode className="h-4 w-4 text-[#E8FF1F]" />
+                <span>Simulador & Webhook n8n / WhatsApp + Anthropic Claude</span>
               </div>
               <p className="text-zinc-400">
                 Quando enviar mensagens no WhatsApp indicando se o gasto é <code className="aureo-mono">PF</code> ou{" "}
-                <code className="aureo-mono">PJ</code>, a IA separa automaticamente no centro de custo correto.
+                <code className="aureo-mono">PJ</code>, a IA classifica e arquiva o recibo no Cofre automaticamente.
               </p>
               <div className="rounded-xl bg-black/60 p-2.5 aureo-mono text-[11px] text-zinc-300 break-all">
                 Interno (Docker n8n): http://aureo-backend:8000/api/webhooks/n8n/transaction
                 <br />
                 Externo (HTTPS): https://vinileite.vexacode.com.br/api/webhooks/n8n/transaction
               </div>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  type="text"
+                  value={waMessage}
+                  onChange={(e) => setWaMessage(e.target.value)}
+                  className="flex-1 rounded-xl border border-white/12 bg-black/50 px-3 py-2 text-xs text-white"
+                  placeholder="Ex: Supermercado 245,90 pix PF"
+                />
+                <button
+                  type="button"
+                  disabled={waLoading}
+                  onClick={() => void handleSimulateWebhook()}
+                  className="flex items-center justify-center gap-1.5 rounded-xl bg-white/12 px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/20 cursor-pointer"
+                >
+                  <Bot className="h-3.5 w-3.5" />
+                  <span>{waLoading ? "Testando..." : "Simular Envio"}</span>
+                </button>
+              </div>
+              {waReply && (
+                <pre className="whitespace-pre-wrap rounded-xl border border-emerald-400/25 bg-emerald-500/[0.08] p-2.5 text-[11px] text-emerald-100 aureo-mono">
+                  {waReply}
+                </pre>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
+              <div>
+                <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                  <Building2 className="h-4 w-4 text-indigo-300" />
+                  <span>Backup Completo em JSON</span>
+                </div>
+                <p className="text-[11px] text-zinc-400 mt-0.5">
+                  Baixe todas as contas, lançamentos, metas, pastas, metadados do Cofre e histórico ME.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => void handleExportJson()}
+                className="flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3.5 py-2 text-xs font-semibold text-white hover:bg-white/15 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>{exporting ? "Exportando..." : "Exportar JSON"}</span>
+              </button>
             </div>
 
             <form onSubmit={handleResetAll} className="rounded-2xl border border-rose-500/30 bg-rose-500/[0.06] p-4 space-y-3">
               <div className="flex items-center gap-2 text-xs font-semibold text-rose-200">
                 <User className="h-4 w-4" />
-                <span>Começar do Zero (Limpar Dados de Exemplo)</span>
+                <span>Começar do Zero (Zerar Dados de Exemplo)</span>
               </div>
               <p className="text-xs text-zinc-300">
-                Apaga transações, cartões, orçamentos, metas, histórico ME e documentos de demonstração, deixando apenas uma conta PF e uma conta PJ zeradas.
+                Apaga dados de exemplo e arquivos de teste, mantendo uma conta PF e uma conta PJ zeradas com suas pastas prontas para uso real.
               </p>
               <div className="flex flex-col gap-2 sm:flex-row">
                 <input
                   type="text"
                   value={resetText}
                   onChange={(e) => setResetText(e.target.value)}
-                  placeholder='Digite ZERAR para confirmar'
+                  placeholder="Digite ZERAR para confirmar"
                   className="aureo-mono flex-1 rounded-xl border border-rose-500/30 bg-black/50 px-3 py-2 text-xs text-white"
                 />
                 <button

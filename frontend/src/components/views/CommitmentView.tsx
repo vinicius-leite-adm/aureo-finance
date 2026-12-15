@@ -1,17 +1,24 @@
 import React from "react";
 import { Plus, ShieldCheck } from "lucide-react";
-import { formatBRL, formatPct } from "../../lib/format";
+import { formatBRL, formatPct, maskMoney } from "../../lib/format";
 import type { BudgetsAnalysis, CommitmentAnalysis } from "../../types/finance";
 import { BudgetSection } from "./BudgetSection";
 
 interface CommitmentViewProps {
   commitment: CommitmentAnalysis;
   budgets: BudgetsAnalysis;
+  hideValues?: boolean;
   onAddFixedExpense: () => void;
   onRefresh: () => void;
 }
 
-export function CommitmentView({ commitment, budgets, onAddFixedExpense, onRefresh }: CommitmentViewProps) {
+export function CommitmentView({
+  commitment,
+  budgets,
+  hideValues = false,
+  onAddFixedExpense,
+  onRefresh,
+}: CommitmentViewProps) {
   const { rule_50_30_20: rule } = commitment;
   const pct = Math.min(100, commitment.commitment_pct);
 
@@ -41,7 +48,7 @@ export function CommitmentView({ commitment, budgets, onAddFixedExpense, onRefre
               <span className="aureo-mono text-4xl sm:text-5xl font-extralight tracking-tight text-white">
                 {formatPct(commitment.commitment_pct, 1)}
               </span>
-              <span className="text-xs text-zinc-400">da renda comprometida</span>
+              <span className="text-xs text-zinc-400">da renda PF comprometida</span>
             </div>
 
             <div className="mt-6">
@@ -72,19 +79,19 @@ export function CommitmentView({ commitment, budgets, onAddFixedExpense, onRefre
             <div>
               <div className="text-zinc-400">Renda PF</div>
               <div className="aureo-mono mt-1 text-sm font-semibold text-white">
-                {formatBRL(commitment.monthly_income)}
+                {maskMoney(formatBRL(commitment.monthly_income), hideValues)}
               </div>
             </div>
             <div>
               <div className="text-zinc-400">Fixas + Parc.</div>
               <div className="aureo-mono mt-1 text-sm font-semibold text-rose-200">
-                {formatBRL(commitment.fixed_scope_total)}
+                {maskMoney(formatBRL(commitment.fixed_scope_total), hideValues)}
               </div>
             </div>
             <div>
               <div className="text-zinc-400">Margem Livre</div>
               <div className="aureo-mono mt-1 text-sm font-semibold text-[#E8FF1F]">
-                {formatBRL(commitment.free_margin_brl)}
+                {maskMoney(formatBRL(commitment.free_margin_brl), hideValues)}
               </div>
             </div>
           </div>
@@ -142,10 +149,7 @@ export function CommitmentView({ commitment, budgets, onAddFixedExpense, onRefre
                     className="h-full rounded-full transition-all duration-700"
                     style={{ width: `${Math.min(100, row.actual)}%`, backgroundColor: row.color }}
                   />
-                  <div
-                    className="absolute top-0 bottom-0 w-0.5 bg-white/70"
-                    style={{ left: `${row.target}%` }}
-                  />
+                  <div className="absolute top-0 bottom-0 w-0.5 bg-white/70" style={{ left: `${row.target}%` }} />
                 </div>
               </div>
             ))}
@@ -153,10 +157,8 @@ export function CommitmentView({ commitment, budgets, onAddFixedExpense, onRefre
         </div>
       </div>
 
-      {/* Orçamentos por Categoria com Burn Rate */}
       <BudgetSection budgets={budgets} scope="PF" onRefresh={onRefresh} />
 
-      {/* Lista de Despesas Fixas e Parceladas PF */}
       <div className="aureo-card p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
@@ -208,7 +210,7 @@ export function CommitmentView({ commitment, budgets, onAddFixedExpense, onRefre
                 </div>
 
                 <div className="aureo-mono text-sm font-semibold text-white text-right shrink-0">
-                  {formatBRL(item.amount)}
+                  {maskMoney(formatBRL(item.amount), hideValues)}
                 </div>
               </div>
             ))

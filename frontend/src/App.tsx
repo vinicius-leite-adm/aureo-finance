@@ -3,6 +3,7 @@ import { SignInPage } from "./components/ui/sign-in-page";
 import { AppShell } from "./components/layout/AppShell";
 import { QuickExpenseModal } from "./components/layout/QuickExpenseModal";
 import { SettingsModal } from "./components/layout/SettingsModal";
+import { StatementImportModal } from "./components/layout/StatementImportModal";
 import { OverviewView } from "./components/views/OverviewView";
 import { CashFlowView } from "./components/views/CashFlowView";
 import { TransactionsView } from "./components/views/TransactionsView";
@@ -15,12 +16,14 @@ import { getPendingOutbox } from "./lib/offlineDb";
 import type { AppTab, DashboardPayload, FinanceScope, Transaction } from "./types/finance";
 
 const SCOPE_KEY = "aureo_active_scope";
+const HIDE_KEY = "aureo_hide_values";
 
 export default function App() {
   const [token, setTokenState] = useState<string | null>(() => getToken());
   const [scope, setScope] = useState<FinanceScope>(() =>
     localStorage.getItem(SCOPE_KEY) === "PJ_ME" ? "PJ_ME" : "PF",
   );
+  const [hideValues, setHideValues] = useState<boolean>(() => localStorage.getItem(HIDE_KEY) === "1");
   const [selectedMonth, setSelectedMonth] = useState<string>(() => new Date().toISOString().slice(0, 7));
   const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -29,8 +32,12 @@ export default function App() {
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== "undefined" ? navigator.onLine : true));
   const [pendingCount, setPendingCount] = useState(0);
   const [syncing, setSyncing] = useState(false);
+
   const [quickOpen, setQuickOpen] = useState(false);
+  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"security" | "accounts" | "preferences" | "data">("security");
 
   const refreshPending = useCallback(async () => {
     const items = await getPendingOutbox();
@@ -104,9 +111,17 @@ export default function App() {
     localStorage.setItem(SCOPE_KEY, nextScope);
     if (nextScope === "PF" && activeTab === "fator-r") {
       setActiveTab("commitment");
-    } else if (nextScope === "PJ_ME" && activeTab === "commitment") {
+    } else if (nextScope === "PJ_ME" && (activeTab === "commitment" || activeTab === "budgets")) {
       setActiveTab("fator-r");
     }
+  };
+
+  const handleToggleHideValues = () => {
+    setHideValues((prev) => {
+      const next = !prev;
+      localStorage.setItem(HIDE_KEY, next ? "1" : "0");
+      return next;
+    });
   };
 
   const handleSignIn = async (e: React.FormEvent<HTMLFormElement>) => {
@@ -186,15 +201,18 @@ export default function App() {
     );
   }
 
-  const handleTransactionCreated = (tx: Transaction, queuedOffline: boolean) => {
-    setDashboard((prev) =>
-      prev && tx.cost_center === scope
-        ? {
-            ...prev,
-            transactions: [tx, ...prev.transactions],
-          }
-        : prev,
-    );
+  const handleTransactionSaved = (tx: Transaction, queuedOffline: boolean) => {
+    setEditingTx(null);
+    setDashboard((prev) => {
+      if (!prev || tx.cost_center !== scope) return prev;
+      const exists = prev.transactions.some((item) => item.id === tx.id);
+      return {
+        ...prev,
+        transactions: exists
+          ? prev.transactions.map((item) => (item.id === tx.id ? tx : item))
+          : [tx, ...prev.transactions],
+      };
+    });
     if (queuedOffline) {
       void refreshPending();
     } else {
@@ -204,13 +222,13 @@ export default function App() {
 
   const handleLocalDelete = (id: string) => {
     setDashboard((prev) =>
-      prev
-        ? {
-            ...prev,
-            transactions: prev.transactions.filter((t) => t.id !== id),
-          }
-        : prev,
+      prev ? { ...prev, transactions: prev.transactions.filter((t) => t.id !== id) } : prev,
     );
+  };
+
+  const openEditModal = (tx: Transaction) => {
+    setEditingTx(tx);
+    setQuickOpen(true);
   };
 
   return (
@@ -218,18 +236,40 @@ export default function App() {
       user={dashboard.user}
       scope={scope}
       onScopeChange={handleScopeChange}
+      month={selectedMonth}
+      onMonthChange={setSelectedMonth}
       activeTab={activeTab}
       onTabChange={setActiveTab}
       isOnline={isOnline}
       pendingCount={pendingCount}
       syncing={syncing}
+      hideValues={hideValues}
+      onToggleHideValues={handleToggleHideValues}
+      isDemoMode={dashboard.is_demo_mode}
+      pendingReviewCount={dashboard.pending_review_count}
       onSyncNow={() => void handleSyncNow()}
-      onOpenQuickExpense={() => setQuickOpen(true)}
-      onOpenSettings={() => setSettingsOpen(true)}
+      onOpenQuickExpense={() => {
+        setEditingTx(null);
+        setQuickOpen(true);
+      }}
+      onOpenImport={() => setImportOpen(true)}
+      onOpenSettings={() => {
+        setSettingsTab("security");
+        setSettingsOpen(true);
+      }}
+      onOpenDemoCleanup={() => {
+        setSettingsTab("data");
+        setSettingsOpen(true);
+      }}
       onLogout={handleLogout}
     >
       {activeTab === "overview" && (
-        <OverviewView dashboard={dashboard} scope={scope} onNavigate={setActiveTab} />
+        <OverviewView
+          dashboard={dashboard}
+          scope={scope}
+          hideValues={hideValues}
+          onNavigate={setActiveTab}
+        />
       )}
       {activeTab === "cashflow" && (
         <CashFlowView
@@ -238,30 +278,40 @@ export default function App() {
           onMonthChange={setSelectedMonth}
           cashflow={dashboard.cashflow}
           pjDre={dashboard.pj_dre}
-          onOpenNewExpense={() => setQuickOpen(true)}
+          accounts={dashboard.all_accounts || dashboard.accounts}
+          hideValues={hideValues}
+          onEditTransaction={openEditModal}
+          onOpenNewExpense={() => {
+            setEditingTx(null);
+            setQuickOpen(true);
+          }}
           onRefresh={() => void loadData()}
         />
       )}
       {activeTab === "transactions" && (
         <TransactionsView
           scope={scope}
+          month={selectedMonth}
           transactions={dashboard.transactions}
+          hideValues={hideValues}
+          onEditTransaction={openEditModal}
+          onOpenImport={() => setImportOpen(true)}
           onRefresh={() => void loadData()}
           onLocalDelete={handleLocalDelete}
         />
       )}
       {activeTab === "fator-r" && scope === "PJ_ME" && (
-        <FatorRView
-          analysis={dashboard.fator_r}
-          budgets={dashboard.budgets}
-          onRefresh={() => void loadData()}
-        />
+        <FatorRView analysis={dashboard.fator_r} budgets={dashboard.budgets} onRefresh={() => void loadData()} />
       )}
-      {activeTab === "commitment" && scope === "PF" && (
+      {(activeTab === "commitment" || activeTab === "budgets") && scope === "PF" && (
         <CommitmentView
           commitment={dashboard.commitment}
           budgets={dashboard.budgets}
-          onAddFixedExpense={() => setQuickOpen(true)}
+          hideValues={hideValues}
+          onAddFixedExpense={() => {
+            setEditingTx(null);
+            setQuickOpen(true);
+          }}
           onRefresh={() => void loadData()}
         />
       )}
@@ -269,15 +319,20 @@ export default function App() {
         <GoalsView
           scope={scope}
           goals={dashboard.goals}
+          accounts={dashboard.accounts}
           emergencyFund={dashboard.emergency_fund}
+          goalsReconciliation={dashboard.goals_reconciliation}
           initialProjection={dashboard.projection}
+          hideValues={hideValues}
           onRefresh={() => void loadData()}
         />
       )}
       {activeTab === "vault" && (
         <VaultView
           scope={scope}
+          folders={dashboard.vault_folders || []}
           documents={dashboard.vault_documents}
+          transactions={dashboard.transactions}
           onRefresh={() => void loadData()}
         />
       )}
@@ -286,14 +341,28 @@ export default function App() {
         open={quickOpen}
         activeScope={scope}
         creditCards={dashboard.credit_cards}
+        editingTx={editingTx}
         isOnline={isOnline}
-        onClose={() => setQuickOpen(false)}
-        onCreated={handleTransactionCreated}
+        onClose={() => {
+          setQuickOpen(false);
+          setEditingTx(null);
+        }}
+        onSaved={handleTransactionSaved}
+      />
+
+      <StatementImportModal
+        open={importOpen}
+        activeScope={scope}
+        accounts={dashboard.all_accounts || dashboard.accounts}
+        onClose={() => setImportOpen(false)}
+        onImported={() => void loadData()}
       />
 
       <SettingsModal
         open={settingsOpen}
+        initialTab={settingsTab}
         user={dashboard.user}
+        accountAdjustments={dashboard.account_adjustments}
         onClose={() => setSettingsOpen(false)}
         onUpdated={() => void loadData()}
         onLogout={handleLogout}

@@ -1,9 +1,9 @@
 import React, { useMemo, useState } from "react";
-import { AlertTriangle, CheckCircle2, Save, SlidersHorizontal, Sparkles } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Edit3, Info, Save, SlidersHorizontal, Sparkles } from "lucide-react";
 import { upsertMeRecord } from "../../lib/api";
 import { simulateFatorRLocal } from "../../lib/fatorR";
 import { formatBRL, formatPct } from "../../lib/format";
-import type { BudgetsAnalysis, FatorRAnalysis } from "../../types/finance";
+import type { BudgetsAnalysis, FatorRAnalysis, MeMonthlyRecord } from "../../types/finance";
 import { BudgetSection } from "./BudgetSection";
 
 interface FatorRViewProps {
@@ -17,6 +17,7 @@ export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
   const [simRevenue, setSimRevenue] = useState<number>(analysis.current_month_revenue);
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState("");
+  const [editingRec, setEditingRec] = useState<MeMonthlyRecord | null>(null);
 
   const simulated = useMemo(
     () => simulateFatorRLocal(analysis.records, simProLabore, simRevenue),
@@ -45,6 +46,21 @@ export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSaveRowEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingRec) return;
+    await upsertMeRecord(editingRec.competence_month, {
+      gross_revenue: Number(editingRec.gross_revenue) || 0,
+      pro_labore: Number(editingRec.pro_labore) || 0,
+      payroll_employees: Number(editingRec.payroll_employees) || 0,
+      payroll_charges: Number(editingRec.payroll_charges) || 0,
+      das_paid: Number(editingRec.das_paid) || 0,
+      notes: editingRec.notes || "Edição manual histórico 12M",
+    });
+    setEditingRec(null);
+    onRefresh();
   };
 
   const ticks = useMemo(() => {
@@ -79,6 +95,8 @@ export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
   }, [simulated.fator_r_pct, simulated.current_annex]);
 
   const { anexo_iii: a3, anexo_v_min_prolabore: a5 } = simulated.comparison;
+  const serverActual = analysis.comparison.current_actual;
+  const savingsVsActual = analysis.comparison.monthly_savings_vs_actual ?? simulated.comparison.monthly_savings;
 
   return (
     <div className="space-y-5">
@@ -148,27 +166,26 @@ export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
                 <span>Simulador de Pró-Labore & Impacto na ME</span>
               </div>
               <h3 className="mt-1 text-xl font-semibold text-white">
-                {simulated.comparison.worth_switching ? (
+                {analysis.current_annex === "V" && savingsVsActual > 0 ? (
                   <>
-                    Economia estimada de{" "}
-                    <span className="text-[#E8FF1F] aureo-mono">
-                      {formatBRL(simulated.comparison.annual_savings)}/ano
-                    </span>
+                    Economia potencial de{" "}
+                    <span className="text-[#E8FF1F] aureo-mono">{formatBRL(savingsVsActual * 12)}/ano</span>
                   </>
                 ) : (
-                  "Comparativo Tributário (DAS + INSS + IRRF)"
+                  <>
+                    Anexo III ativo · Economizando{" "}
+                    <span className="text-[#E8FF1F] aureo-mono">{formatBRL(simulated.comparison.annual_savings)}/ano</span> vs Anexo V
+                  </>
                 )}
               </h3>
             </div>
             <button
               type="button"
-              onClick={() => {
-                setSimProLabore(simulated.min_pro_labore_this_month);
-              }}
+              onClick={() => setSimProLabore(simulated.min_pro_labore_this_month)}
               className="flex items-center gap-1.5 rounded-xl border border-[#E8FF1F]/40 bg-[#E8FF1F]/10 px-3 py-1.5 text-xs font-semibold text-[#E8FF1F] hover:bg-[#E8FF1F]/20 cursor-pointer"
             >
               <Sparkles className="h-3.5 w-3.5" />
-              <span>Simular Pró-Labore Ótimo ({formatBRL(simulated.min_pro_labore_this_month)})</span>
+              <span>Simular Mínimo Anexo III ({formatBRL(simulated.min_pro_labore_this_month)})</span>
             </button>
           </div>
 
@@ -181,7 +198,7 @@ export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
               <input
                 type="range"
                 min={1518}
-                max={15000}
+                max={18000}
                 step={100}
                 value={simProLabore}
                 onChange={(e) => setSimProLabore(Number(e.target.value))}
@@ -196,7 +213,7 @@ export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
               <input
                 type="range"
                 min={5000}
-                max={45000}
+                max={55000}
                 step={250}
                 value={simRevenue}
                 onChange={(e) => setSimRevenue(Number(e.target.value))}
@@ -205,49 +222,69 @@ export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="rounded-2xl border border-[#E8FF1F]/30 bg-[#E8FF1F]/[0.06] p-4">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#E8FF1F]">Cenário Anexo III (Fator R ≥ 28%)</span>
-                <span className="aureo-mono text-xs text-zinc-300">{formatPct(a3.effective_rate_pct, 2)}</span>
+          {/* 3 colunas comparativas quando cenário atual disponível: Atual vs Anexo III vs Anexo V */}
+          <div className={`grid grid-cols-1 gap-3 ${serverActual ? "md:grid-cols-3" : "sm:grid-cols-2"}`}>
+            {serverActual && (
+              <div className="rounded-2xl border border-indigo-400/25 bg-indigo-500/[0.06] p-3.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-indigo-200">Cenário Atual Real</span>
+                  <span className="aureo-mono text-zinc-300">{formatPct(serverActual.effective_rate_pct, 2)}</span>
+                </div>
+                <div className="mt-2.5 space-y-1 text-[11px] text-zinc-300">
+                  <div className="flex justify-between">
+                    <span>Pró-labore</span>
+                    <span className="aureo-mono">{formatBRL(serverActual.pro_labore)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>DAS / INSS / IR</span>
+                    <span className="aureo-mono">{formatBRL(serverActual.das + serverActual.inss + serverActual.irrf)}</span>
+                  </div>
+                  <div className="flex justify-between border-t border-white/10 pt-1.5 font-semibold text-white">
+                    <span>Total/mês</span>
+                    <span className="aureo-mono">{formatBRL(serverActual.total_tax)}</span>
+                  </div>
+                </div>
               </div>
-              <div className="mt-3 space-y-1 text-xs text-zinc-300">
+            )}
+
+            <div className="rounded-2xl border border-[#E8FF1F]/30 bg-[#E8FF1F]/[0.06] p-3.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-[#E8FF1F]">Anexo III (Fator R ≥ 28%)</span>
+                <span className="aureo-mono text-zinc-300">{formatPct(a3.effective_rate_pct, 2)}</span>
+              </div>
+              <div className="mt-2.5 space-y-1 text-[11px] text-zinc-300">
                 <div className="flex justify-between">
-                  <span>Pró-labore sugerido</span>
+                  <span>Pró-labore</span>
                   <span className="aureo-mono">{formatBRL(a3.pro_labore)}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span>DAS + INSS + IRRF</span>
-                  <span className="aureo-mono">
-                    {formatBRL(a3.das)} + {formatBRL(a3.inss)} + {formatBRL(a3.irrf)}
-                  </span>
+                  <span>DAS + INSS + IR</span>
+                  <span className="aureo-mono">{formatBRL(a3.das)} + {formatBRL(a3.inss + a3.irrf)}</span>
                 </div>
-                <div className="flex justify-between border-t border-white/10 pt-2 font-semibold text-white">
-                  <span>Carga Tributária Total</span>
-                  <span className="aureo-mono text-[#E8FF1F]">{formatBRL(a3.total_tax)}/mês</span>
+                <div className="flex justify-between border-t border-white/10 pt-1.5 font-semibold text-white">
+                  <span>Total/mês</span>
+                  <span className="aureo-mono text-[#E8FF1F]">{formatBRL(a3.total_tax)}</span>
                 </div>
               </div>
             </div>
 
-            <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-4">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-300">Cenário Anexo V (1 salário mín.)</span>
-                <span className="aureo-mono text-xs text-zinc-400">{formatPct(a5.effective_rate_pct, 2)}</span>
+            <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-3.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-semibold text-zinc-300">Anexo V (Mínimo)</span>
+                <span className="aureo-mono text-zinc-400">{formatPct(a5.effective_rate_pct, 2)}</span>
               </div>
-              <div className="mt-3 space-y-1 text-xs text-zinc-400">
+              <div className="mt-2.5 space-y-1 text-[11px] text-zinc-400">
                 <div className="flex justify-between">
-                  <span>Pró-labore mínimo</span>
+                  <span>Pró-labore</span>
                   <span className="aureo-mono">{formatBRL(a5.pro_labore)}</span>
                 </div>
                 <div className="flex justify-between">
-                  <span>DAS + INSS + IRRF</span>
-                  <span className="aureo-mono">
-                    {formatBRL(a5.das)} + {formatBRL(a5.inss)} + {formatBRL(a5.irrf)}
-                  </span>
+                  <span>DAS + INSS + IR</span>
+                  <span className="aureo-mono">{formatBRL(a5.das)} + {formatBRL(a5.inss + a5.irrf)}</span>
                 </div>
-                <div className="flex justify-between border-t border-white/10 pt-2 font-semibold text-zinc-200">
-                  <span>Carga Tributária Total</span>
-                  <span className="aureo-mono">{formatBRL(a5.total_tax)}/mês</span>
+                <div className="flex justify-between border-t border-white/10 pt-1.5 font-semibold text-zinc-200">
+                  <span>Total/mês</span>
+                  <span className="aureo-mono">{formatBRL(a5.total_tax)}</span>
                 </div>
               </div>
             </div>
@@ -281,19 +318,85 @@ export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
         </div>
       </div>
 
-      {/* Orçamento de Despesas PJ (Burn Rate) */}
+      {/* Disclaimer Gerencial */}
+      <div className="flex items-start gap-2.5 rounded-2xl border border-white/10 bg-white/[0.025] px-4 py-3 text-xs text-zinc-400">
+        <Info className="mt-0.5 h-4 w-4 shrink-0 text-indigo-300" />
+        <span>
+          {analysis.disclaimer ||
+            "Simulação gerencial baseada na Lei Complementar 123/2006 (Fator R = FS12 / RBT12). Valide a apuração mensal do DAS e guias trabalhistas com seu contador antes do fechamento fiscal."}
+        </span>
+      </div>
+
       <BudgetSection budgets={budgets} scope="PJ_ME" onRefresh={onRefresh} />
 
-      {/* Tabela dos Últimos 12 Meses */}
-      <div className="aureo-card p-5 sm:p-6">
-        <div className="flex items-center justify-between mb-4">
+      {/* Tabela dos Últimos 12 Meses Editável */}
+      <div className="aureo-card p-5 sm:p-6 space-y-4">
+        <div className="flex items-center justify-between">
           <div>
             <h3 className="text-base font-semibold text-white">Histórico Fiscal 12 Meses (RBT12 × FS12)</h3>
-            <p className="text-xs text-zinc-400">Base móvel usada pela Receita Federal para apuração mensal do Fator R</p>
+            <p className="text-xs text-zinc-400">Clique no lápis de qualquer competência para corrigir faturamento, pró-labore ou DAS</p>
           </div>
         </div>
+
+        {editingRec && (
+          <form onSubmit={handleSaveRowEdit} className="grid grid-cols-2 gap-2.5 rounded-2xl border border-[#E8FF1F]/35 bg-[#E8FF1F]/[0.05] p-3.5 sm:grid-cols-6 items-end text-xs">
+            <div>
+              <div className="text-[11px] text-zinc-400 mb-1">Competência</div>
+              <div className="aureo-mono font-semibold text-white py-1.5">{editingRec.competence_month}</div>
+            </div>
+            <div>
+              <label className="block text-[11px] text-zinc-400 mb-1">Fat. Bruto</label>
+              <input
+                type="number"
+                step="0.01"
+                value={editingRec.gross_revenue}
+                onChange={(e) => setEditingRec({ ...editingRec, gross_revenue: Number(e.target.value) })}
+                className="aureo-mono w-full rounded-lg border border-white/15 bg-black/60 px-2 py-1.5 text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-zinc-400 mb-1">Pró-Labore</label>
+              <input
+                type="number"
+                step="0.01"
+                value={editingRec.pro_labore}
+                onChange={(e) => setEditingRec({ ...editingRec, pro_labore: Number(e.target.value) })}
+                className="aureo-mono w-full rounded-lg border border-white/15 bg-black/60 px-2 py-1.5 text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-zinc-400 mb-1">Encargos</label>
+              <input
+                type="number"
+                step="0.01"
+                value={editingRec.payroll_charges}
+                onChange={(e) => setEditingRec({ ...editingRec, payroll_charges: Number(e.target.value) })}
+                className="aureo-mono w-full rounded-lg border border-white/15 bg-black/60 px-2 py-1.5 text-white"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-zinc-400 mb-1">DAS Pago</label>
+              <input
+                type="number"
+                step="0.01"
+                value={editingRec.das_paid}
+                onChange={(e) => setEditingRec({ ...editingRec, das_paid: Number(e.target.value) })}
+                className="aureo-mono w-full rounded-lg border border-white/15 bg-black/60 px-2 py-1.5 text-white"
+              />
+            </div>
+            <div className="flex gap-1.5">
+              <button type="submit" className="flex-1 rounded-lg bg-[#E8FF1F] py-1.5 font-semibold text-black cursor-pointer">
+                Salvar
+              </button>
+              <button type="button" onClick={() => setEditingRec(null)} className="rounded-lg border border-white/15 px-2.5 py-1.5 text-zinc-300 cursor-pointer">
+                ✕
+              </button>
+            </div>
+          </form>
+        )}
+
         <div className="overflow-x-auto no-scrollbar">
-          <table className="w-full min-w-[560px] text-left text-xs">
+          <table className="w-full min-w-[600px] text-left text-xs">
             <thead>
               <tr className="border-b border-white/10 text-zinc-400 uppercase tracking-wider text-[10px]">
                 <th className="py-2.5 pr-4">Competência</th>
@@ -301,7 +404,8 @@ export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
                 <th className="py-2.5 pr-4 text-right">Pró-Labore</th>
                 <th className="py-2.5 pr-4 text-right">Encargos / Folha</th>
                 <th className="py-2.5 pr-4 text-right">Fator R Mês</th>
-                <th className="py-2.5 text-right">DAS Pago</th>
+                <th className="py-2.5 pr-3 text-right">DAS Pago</th>
+                <th className="py-2.5 text-right">Editar</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.06]">
@@ -322,7 +426,17 @@ export function FatorRView({ analysis, budgets, onRefresh }: FatorRViewProps) {
                     >
                       {formatPct(ratio, 1)}
                     </td>
-                    <td className="py-2.5 text-right aureo-mono text-zinc-400">{formatBRL(r.das_paid)}</td>
+                    <td className="py-2.5 pr-3 text-right aureo-mono text-zinc-400">{formatBRL(r.das_paid)}</td>
+                    <td className="py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setEditingRec(r)}
+                        aria-label={`Editar ${r.competence_month}`}
+                        className="rounded-lg p-1 text-zinc-400 hover:bg-white/10 hover:text-white cursor-pointer"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                      </button>
+                    </td>
                   </tr>
                 );
               })}

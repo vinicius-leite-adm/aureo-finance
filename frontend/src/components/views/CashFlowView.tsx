@@ -7,9 +7,13 @@ import {
   ChevronLeft,
   ChevronRight,
   CreditCard,
+  Edit3,
+  LineChart,
   Plus,
   Repeat,
+  RotateCcw,
   ShieldCheck,
+  Table2,
   Trash2,
 } from "lucide-react";
 import {
@@ -18,11 +22,12 @@ import {
   deleteTransaction,
   generateRecurring,
   payCardStatement,
+  refundCardStatement,
   transferPjToPf,
   updateTransaction,
 } from "../../lib/api";
-import { formatBRL, formatBRLCompact, formatDateBR } from "../../lib/format";
-import type { CashFlowAnalysis, FinanceScope, PjDreAnalysis } from "../../types/finance";
+import { formatBRL, formatBRLCompact, formatDateBR, formatMonthLabel, maskMoney } from "../../lib/format";
+import type { Account, CashFlowAnalysis, CashFlowItem, FinanceScope, PjDreAnalysis, Transaction } from "../../types/finance";
 
 interface CashFlowViewProps {
   scope: FinanceScope;
@@ -30,24 +35,12 @@ interface CashFlowViewProps {
   onMonthChange: (nextMonth: string) => void;
   cashflow: CashFlowAnalysis;
   pjDre: PjDreAnalysis | null;
+  accounts?: Account[];
+  hideValues?: boolean;
+  onEditTransaction: (tx: Transaction) => void;
   onOpenNewExpense: () => void;
   onRefresh: () => void;
 }
-
-const MONTH_NAMES_PT = [
-  "Janeiro",
-  "Fevereiro",
-  "Março",
-  "Abril",
-  "Maio",
-  "Junho",
-  "Julho",
-  "Agosto",
-  "Setembro",
-  "Outubro",
-  "Novembro",
-  "Dezembro",
-];
 
 function shiftMonth(ym: string, delta: number): string {
   const [yStr, mStr] = ym.split("-");
@@ -70,10 +63,14 @@ export function CashFlowView({
   onMonthChange,
   cashflow,
   pjDre,
+  accounts = [],
+  hideValues = false,
+  onEditTransaction,
   onOpenNewExpense,
   onRefresh,
 }: CashFlowViewProps) {
   const [itemFilter, setItemFilter] = useState<"all" | "pending" | "overdue" | "paid">("all");
+  const [chartView, setChartView] = useState<"chart" | "table">("chart");
   const [hoverDayIdx, setHoverDayIdx] = useState<number | null>(null);
   const [busyMsg, setBusyMsg] = useState("");
 
@@ -90,8 +87,19 @@ export function CashFlowView({
   const [cardDue, setCardDue] = useState("12");
   const [cardLimit, setCardLimit] = useState("12000");
 
-  const [yStr, mStr] = month.split("-");
-  const monthLabel = `${MONTH_NAMES_PT[(Number(mStr) || 1) - 1]} ${yStr}`;
+  // Pagamento parcial por cartão
+  const [partialCardId, setPartialCardId] = useState<string | null>(null);
+  const [partialAmount, setPartialAmount] = useState("");
+
+  const monthLabel = formatMonthLabel(month, true);
+  const pjCashAccBalance = useMemo(
+    () => accounts.filter((a) => a.scope === "PJ_ME").reduce((s, a) => s + a.balance, 0),
+    [accounts],
+  );
+  const pfCashAccBalance = useMemo(
+    () => accounts.filter((a) => a.scope === "PF" && (a.account_type === "checking" || a.account_type === "savings")).reduce((s, a) => s + a.balance, 0),
+    [accounts],
+  );
 
   const filteredItems = useMemo(() => {
     return cashflow.items.filter((it) => {
@@ -102,8 +110,8 @@ export function CashFlowView({
     });
   }, [cashflow.items, itemFilter]);
 
-  const handleToggleStatus = async (id: string, currentStatus: "paid" | "pending") => {
-    await updateTransaction(id, { status: currentStatus === "paid" ? "pending" : "paid" });
+  const handleToggleStatus = async (it: CashFlowItem) => {
+    await updateTransaction(it.id, { status: it.status === "paid" ? "pending" : "paid" });
     onRefresh();
   };
 
@@ -126,7 +134,7 @@ export function CashFlowView({
       transfer_type: transferType,
     });
     setShowTransfer(false);
-    setBusyMsg(`Transferência de ${formatBRL(val)} lançada (saída PJ + entrada PF).`);
+    setBusyMsg(`Transferência atômica de ${formatBRL(val)} lançada (saída PJ + entrada PF vinculadas).`);
     onRefresh();
   };
 
@@ -147,21 +155,32 @@ export function CashFlowView({
     onRefresh();
   };
 
-  const handlePayStatement = async (cardId: string) => {
-    const res = await payCardStatement(cardId, month);
-    setBusyMsg(`Fatura paga: ${formatBRL(res.paid_amount)} (${res.paid_count} itens).`);
+  const handlePayStatement = async (cardId: string, customAmount?: number) => {
+    const res = await payCardStatement(cardId, month, customAmount);
+    setPartialCardId(null);
+    setPartialAmount("");
+    setBusyMsg(
+      `Fatura paga: ${formatBRL(res.paid_amount)} (${res.paid_count} item(ns))` +
+        (res.remaining_amount && res.remaining_amount > 0 ? ` · Restante aberto: ${formatBRL(res.remaining_amount)}` : "."),
+    );
     onRefresh();
   };
 
-  // Gráfico SVG da curva diária de saldo
+  const handleRefundStatement = async (cardId: string) => {
+    const res = await refundCardStatement(cardId, month);
+    setBusyMsg(`Estorno realizado: ${formatBRL(res.refunded_amount)} devolvido para a conta (${res.refunded_count} itens).`);
+    onRefresh();
+  };
+
+  // Gráfico SVG com linha sólida (realizado) e tracejada (projetado) + marcador Hoje
   const chart = useMemo(() => {
     const pts = cashflow.daily_series;
     if (!pts.length) return null;
     const W = 780;
-    const H = 220;
-    const padL = 62;
+    const H = 225;
+    const padL = 64;
     const padR = 16;
-    const padT = 18;
+    const padT = 20;
     const padB = 30;
     const vals = pts.map((p) => p.balance);
     const minVal = Math.min(0, ...vals) * 1.1;
@@ -173,10 +192,43 @@ export function CashFlowView({
 
     const coords = pts.map((p, i): [number, number] => [xAt(i), yAt(p.balance)]);
     const pathAll = coords.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const firstProjIdx = pts.findIndex((p) => p.is_projected);
+    const splitIdx = firstProjIdx === -1 ? pts.length - 1 : Math.max(0, firstProjIdx - 1);
+
+    const realizedCoords = coords.slice(0, splitIdx + 1);
+    const projectedCoords = coords.slice(splitIdx);
+    const realizedPath =
+      realizedCoords.length > 1
+        ? realizedCoords.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ")
+        : "";
+    const projectedPath =
+      projectedCoords.length > 1
+        ? projectedCoords.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ")
+        : "";
+
     const zeroY = yAt(0);
     const areaAll = `${pathAll} L${coords[coords.length - 1][0].toFixed(1)},${Math.min(H - padB, zeroY).toFixed(1)} L${coords[0][0].toFixed(1)},${Math.min(H - padB, zeroY).toFixed(1)} Z`;
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const todayIdx = pts.findIndex((p) => p.date === todayIso);
 
-    return { W, H, padL, padR, padT, padB, pts, xAt, yAt, pathAll, areaAll, zeroY, minVal, maxVal };
+    return {
+      W,
+      H,
+      padL,
+      padR,
+      padT,
+      padB,
+      pts,
+      xAt,
+      yAt,
+      realizedPath,
+      projectedPath,
+      areaAll,
+      zeroY,
+      todayIdx,
+      minVal,
+      maxVal,
+    };
   }, [cashflow.daily_series]);
 
   const activeDay =
@@ -184,9 +236,11 @@ export function CashFlowView({
       ? cashflow.daily_series[hoverDayIdx]
       : cashflow.daily_series[cashflow.daily_series.length - 1];
 
+  const numericTransfer = Number(transferAmount) || 0;
+
   return (
     <div className="space-y-5">
-      {/* Barra de Mês + Ações Rápidas */}
+      {/* Cabeçalho Fluxo + Ações */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <button
@@ -197,7 +251,7 @@ export function CashFlowView({
           >
             <ChevronLeft className="h-4 w-4" />
           </button>
-          <div className="min-w-[140px] text-center">
+          <div className="min-w-[148px] text-center">
             <div className="text-sm font-semibold text-white">{monthLabel}</div>
             <div className="text-[11px] text-zinc-400">
               {scope === "PJ_ME" ? "Caixa Empresarial (PJ)" : "Caixa Pessoal (PF)"}
@@ -252,43 +306,71 @@ export function CashFlowView({
         </div>
       )}
 
-      {/* Modal inline de Transferência PJ -> PF */}
+      {/* Aviso de Cartões sem vínculo ou Parcelas futuras */}
+      {((cashflow.pending_future_months_count || 0) > 0 || (cashflow.unidentified_card_count || 0) > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-white/10 bg-white/[0.03] px-4 py-2.5 text-xs text-zinc-300">
+          {(cashflow.pending_future_months_count || 0) > 0 && (
+            <span>
+              Parcelas/agendamentos futuros fora deste mês:{" "}
+              <strong className="aureo-mono text-white">
+                {cashflow.pending_future_months_count} item(ns) ({formatBRL(cashflow.pending_future_months_amount || 0)})
+              </strong>
+            </span>
+          )}
+          {(cashflow.unidentified_card_count || 0) > 0 && (
+            <span className="text-amber-300">
+              {cashflow.unidentified_card_count} compra(s) no crédito sem cartão vinculado — edite para associar ao ciclo de fatura.
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Transferência PJ -> PF com Preview de Impacto */}
       {showTransfer && scope === "PJ_ME" && (
-        <form onSubmit={handleTransfer} className="aureo-card grid grid-cols-1 gap-3 p-5 sm:grid-cols-4 items-end border-indigo-400/30">
-          <div>
-            <label className="mb-1 block text-xs text-zinc-400">Modalidade da Retirada</label>
-            <select
-              value={transferType}
-              onChange={(e) => setTransferType(e.target.value as typeof transferType)}
-              className="w-full rounded-xl border border-white/12 bg-zinc-900 px-3 py-2 text-xs text-white"
-            >
-              <option value="pro_labore">Pró-Labore (Fator R)</option>
-              <option value="distribuicao_lucros">Distribuição de Lucros (Isento IR)</option>
-            </select>
+        <form onSubmit={handleTransfer} className="aureo-card p-5 space-y-3 border-indigo-400/30">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3 items-end">
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Modalidade da Retirada</label>
+              <select
+                value={transferType}
+                onChange={(e) => setTransferType(e.target.value as typeof transferType)}
+                className="w-full rounded-xl border border-white/12 bg-zinc-900 px-3 py-2 text-xs text-white"
+              >
+                <option value="pro_labore">Pró-Labore (Conta para Fator R)</option>
+                <option value="distribuicao_lucros">Distribuição de Lucros (Isento IR)</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs text-zinc-400">Valor (R$)</label>
+              <input
+                type="number"
+                min="1"
+                step="100"
+                required
+                value={transferAmount}
+                onChange={(e) => setTransferAmount(e.target.value)}
+                className="aureo-mono w-full rounded-xl border border-white/12 bg-black/50 px-3 py-2 text-sm text-white"
+              />
+            </div>
+            <div className="flex gap-2">
+              <button type="submit" className="flex-1 rounded-xl bg-indigo-400 py-2 text-xs font-semibold text-black cursor-pointer">
+                Confirmar Transferência
+              </button>
+              <button type="button" onClick={() => setShowTransfer(false)} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-zinc-300 cursor-pointer">
+                Cancelar
+              </button>
+            </div>
           </div>
-          <div>
-            <label className="mb-1 block text-xs text-zinc-400">Valor (R$)</label>
-            <input
-              type="number"
-              min="1"
-              step="100"
-              required
-              value={transferAmount}
-              onChange={(e) => setTransferAmount(e.target.value)}
-              className="aureo-mono w-full rounded-xl border border-white/12 bg-black/50 px-3 py-2 text-sm text-white"
-            />
-          </div>
-          <div className="text-[11px] text-zinc-400 sm:pb-2">
-            Debita a conta PJ e credita automaticamente na conta PF sem misturar relatórios.
-          </div>
-          <div className="flex gap-2">
-            <button type="submit" className="flex-1 rounded-xl bg-indigo-400 py-2 text-xs font-semibold text-black cursor-pointer">
-              Confirmar
-            </button>
-            <button type="button" onClick={() => setShowTransfer(false)} className="rounded-xl border border-white/15 px-3 py-2 text-xs text-zinc-300 cursor-pointer">
-              Cancelar
-            </button>
-          </div>
+          {numericTransfer > 0 && (
+            <div className="flex flex-wrap items-center gap-4 text-[11px] text-zinc-300 border-t border-white/10 pt-2.5 aureo-mono">
+              <span>Caixa PJ após: {formatBRL(pjCashAccBalance - numericTransfer)}</span>
+              <span>·</span>
+              <span>Saldo PF após: {formatBRL(pfCashAccBalance + numericTransfer)}</span>
+              {pjCashAccBalance - numericTransfer < 0 && (
+                <span className="text-rose-300 font-sans">Atenção: saldo da conta PJ ficará negativo!</span>
+              )}
+            </div>
+          )}
         </form>
       )}
 
@@ -297,7 +379,7 @@ export function CashFlowView({
         <div className="aureo-card p-4 sm:p-5">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">Saldo Atual em Conta</div>
           <div className="aureo-mono mt-1.5 text-xl sm:text-2xl font-light text-white">
-            {formatBRL(cashflow.current_balance)}
+            {maskMoney(formatBRL(cashflow.current_balance), hideValues)}
           </div>
           <div className="mt-1 text-[11px] text-zinc-500">
             Realizado mês: +{formatBRLCompact(cashflow.realized_income)} / −{formatBRLCompact(cashflow.realized_expense)}
@@ -305,21 +387,21 @@ export function CashFlowView({
         </div>
 
         <div className="aureo-card p-4 sm:p-5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">A Receber (Pendente)</div>
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">A Receber (Mês)</div>
           <div className="aureo-mono mt-1.5 text-xl sm:text-2xl font-light text-emerald-300">
-            {formatBRL(cashflow.pending_income)}
+            {maskMoney(formatBRL(cashflow.pending_income), hideValues)}
           </div>
-          <div className="mt-1 text-[11px] text-zinc-500">Entradas previstas no mês</div>
+          <div className="mt-1 text-[11px] text-zinc-500">Abertura mês: {formatBRLCompact(cashflow.opening_balance)}</div>
         </div>
 
         <div className="aureo-card p-4 sm:p-5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">A Pagar (Pendente)</div>
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">A Pagar (Mês)</div>
           <div className="aureo-mono mt-1.5 text-xl sm:text-2xl font-light text-rose-200">
-            {formatBRL(cashflow.pending_expense)}
+            {maskMoney(formatBRL(cashflow.pending_expense), hideValues)}
           </div>
           <div className="mt-1 text-[11px] text-amber-300">
             {cashflow.overdue_count > 0
-              ? `${cashflow.overdue_count} conta(s) vencida(s): ${formatBRL(cashflow.overdue_amount)}`
+              ? `${cashflow.overdue_count} vencida(s): ${formatBRL(cashflow.overdue_amount)}`
               : "Nenhuma conta em atraso"}
           </div>
         </div>
@@ -331,29 +413,31 @@ export function CashFlowView({
               cashflow.projected_end_balance < 0 ? "text-rose-300" : "text-[#E8FF1F]"
             }`}
           >
-            {formatBRL(cashflow.projected_end_balance)}
+            {maskMoney(formatBRL(cashflow.projected_end_balance), hideValues)}
           </div>
           <div className="mt-1 text-[11px] text-zinc-400">
             {cashflow.negative_risk
-              ? `Risco de caixa negativo (${cashflow.lowest_balance_date.slice(8, 10)}/${cashflow.lowest_balance_date.slice(5, 7)})`
-              : `Mínimo no mês: ${formatBRLCompact(cashflow.lowest_projected_balance)}`}
+              ? `Risco futuro negativo em ${formatDateBR(cashflow.lowest_balance_date)}`
+              : `Mínimo futuro: ${formatBRLCompact(cashflow.lowest_projected_balance)}`}
           </div>
         </div>
       </div>
 
-      {/* Curva Diária de Saldo Projetado */}
+      {/* Curva Diária com Alternância Gráfico <-> Tabela */}
       {chart && (
         <div className="aureo-card p-5 sm:p-6">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Curva de Saldo Diário (Previsto × Realizado)
-              </span>
+              <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                <span>Curva de Saldo Diário · Realizado (sólido) × Projetado (tracejado)</span>
+              </div>
               <h3 className="mt-1 text-base sm:text-lg font-semibold text-white">
                 {activeDay ? (
                   <>
                     Dia {activeDay.label}:{" "}
-                    <span className="aureo-mono text-[#E8FF1F]">{formatBRL(activeDay.balance)}</span>
+                    <span className="aureo-mono text-[#E8FF1F]">
+                      {maskMoney(formatBRL(activeDay.balance), hideValues)}
+                    </span>
                   </>
                 ) : (
                   "Evolução Diária"
@@ -361,107 +445,194 @@ export function CashFlowView({
               </h3>
               {activeDay && (
                 <p className="text-xs text-zinc-400 aureo-mono">
-                  Entradas dia: +{formatBRL(activeDay.inflow)} · Saídas dia: −{formatBRL(activeDay.outflow)} ·{" "}
+                  Entradas: +{formatBRL(activeDay.inflow)} · Saídas: −{formatBRL(activeDay.outflow)} ·{" "}
                   {activeDay.is_projected ? "Projetado" : "Realizado"}
                 </p>
               )}
             </div>
-            {cashflow.negative_risk && (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/20 px-3 py-1 text-xs font-semibold text-rose-200">
-                <AlertTriangle className="h-3.5 w-3.5" /> Alerta de saldo negativo no mês
-              </span>
-            )}
-          </div>
 
-          <div className="mt-4 w-full overflow-x-auto no-scrollbar">
-            <svg
-              viewBox={`0 0 ${chart.W} ${chart.H}`}
-              className="w-full min-w-[460px] h-52 select-none"
-              onMouseLeave={() => setHoverDayIdx(null)}
-            >
-              <defs>
-                <linearGradient id="cashGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={scope === "PJ_ME" ? "#818CF8" : "#E8FF1F"} stopOpacity="0.28" />
-                  <stop offset="100%" stopColor={scope === "PJ_ME" ? "#818CF8" : "#E8FF1F"} stopOpacity="0.0" />
-                </linearGradient>
-              </defs>
-
-              {chart.minVal < 0 && (
-                <line
-                  x1={chart.padL}
-                  x2={chart.W - chart.padR}
-                  y1={chart.zeroY}
-                  y2={chart.zeroY}
-                  stroke="rgba(251,113,133,0.45)"
-                  strokeDasharray="4 4"
-                />
+            <div className="flex items-center gap-2">
+              {cashflow.negative_risk && (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-rose-500/20 px-3 py-1 text-xs font-semibold text-rose-200">
+                  <AlertTriangle className="h-3.5 w-3.5" /> Risco futuro negativo
+                </span>
               )}
-
-              <path d={chart.areaAll} fill="url(#cashGrad)" />
-              <path
-                d={chart.pathAll}
-                fill="none"
-                stroke={scope === "PJ_ME" ? "#818CF8" : "#E8FF1F"}
-                strokeWidth="2.6"
-                strokeLinejoin="round"
-              />
-
-              {chart.pts.map((p, i) => {
-                const cx = chart.xAt(i);
-                const cy = chart.yAt(p.balance);
-                const showTick = i === 0 || i === chart.pts.length - 1 || p.day % 5 === 0;
-                return (
-                  <g key={p.day}>
-                    {showTick && (
-                      <text
-                        x={cx}
-                        y={chart.H - 8}
-                        textAnchor="middle"
-                        fill="rgba(255,255,255,0.42)"
-                        fontSize="10"
-                      >
-                        {p.day}
-                      </text>
-                    )}
-                    {hoverDayIdx === i && (
-                      <circle cx={cx} cy={cy} r="5" fill="#fff" stroke="#000" strokeWidth="2" />
-                    )}
-                    <rect
-                      x={cx - 10}
-                      y={chart.padT}
-                      width="20"
-                      height={chart.H - chart.padT - chart.padB}
-                      fill="transparent"
-                      onMouseEnter={() => setHoverDayIdx(i)}
-                      onTouchStart={() => setHoverDayIdx(i)}
-                    />
-                  </g>
-                );
-              })}
-
-              <text x={4} y={chart.padT + 10} fill="rgba(255,255,255,0.45)" fontSize="10">
-                {formatBRLCompact(chart.maxVal)}
-              </text>
-              <text x={4} y={chart.H - chart.padB} fill="rgba(255,255,255,0.45)" fontSize="10">
-                {formatBRLCompact(chart.minVal)}
-              </text>
-            </svg>
+              <div className="flex items-center rounded-xl border border-white/12 bg-black/50 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setChartView("chart")}
+                  className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs cursor-pointer ${
+                    chartView === "chart" ? "bg-white text-black font-medium" : "text-zinc-400"
+                  }`}
+                >
+                  <LineChart className="h-3.5 w-3.5" />
+                  <span>Curva</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setChartView("table")}
+                  className={`flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs cursor-pointer ${
+                    chartView === "table" ? "bg-white text-black font-medium" : "text-zinc-400"
+                  }`}
+                >
+                  <Table2 className="h-3.5 w-3.5" />
+                  <span>Tabela</span>
+                </button>
+              </div>
+            </div>
           </div>
+
+          {chartView === "chart" ? (
+            <div className="mt-4 w-full overflow-x-auto no-scrollbar">
+              <svg
+                viewBox={`0 0 ${chart.W} ${chart.H}`}
+                className="w-full min-w-[460px] h-52 select-none"
+                onMouseLeave={() => setHoverDayIdx(null)}
+              >
+                <defs>
+                  <linearGradient id="cashGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={scope === "PJ_ME" ? "#818CF8" : "#E8FF1F"} stopOpacity="0.25" />
+                    <stop offset="100%" stopColor={scope === "PJ_ME" ? "#818CF8" : "#E8FF1F"} stopOpacity="0.0" />
+                  </linearGradient>
+                </defs>
+
+                {chart.minVal < 0 && (
+                  <line
+                    x1={chart.padL}
+                    x2={chart.W - chart.padR}
+                    y1={chart.zeroY}
+                    y2={chart.zeroY}
+                    stroke="rgba(251,113,133,0.45)"
+                    strokeDasharray="4 4"
+                  />
+                )}
+
+                {chart.todayIdx >= 0 && (
+                  <g>
+                    <line
+                      x1={chart.xAt(chart.todayIdx)}
+                      x2={chart.xAt(chart.todayIdx)}
+                      y1={chart.padT}
+                      y2={chart.H - chart.padB}
+                      stroke="rgba(255,255,255,0.45)"
+                      strokeDasharray="3 3"
+                    />
+                    <text
+                      x={chart.xAt(chart.todayIdx)}
+                      y={chart.padT - 5}
+                      textAnchor="middle"
+                      fill="#fff"
+                      fontSize="9"
+                    >
+                      Hoje
+                    </text>
+                  </g>
+                )}
+
+                <path d={chart.areaAll} fill="url(#cashGrad)" />
+                {chart.realizedPath && (
+                  <path
+                    d={chart.realizedPath}
+                    fill="none"
+                    stroke={scope === "PJ_ME" ? "#818CF8" : "#E8FF1F"}
+                    strokeWidth="2.8"
+                    strokeLinejoin="round"
+                  />
+                )}
+                {chart.projectedPath && (
+                  <path
+                    d={chart.projectedPath}
+                    fill="none"
+                    stroke={scope === "PJ_ME" ? "#A5B4FC" : "#E8FF1F"}
+                    strokeWidth="2.4"
+                    strokeDasharray="6 5"
+                    strokeOpacity="0.82"
+                    strokeLinejoin="round"
+                  />
+                )}
+
+                {chart.pts.map((p, i) => {
+                  const cx = chart.xAt(i);
+                  const cy = chart.yAt(p.balance);
+                  const showTick = i === 0 || i === chart.pts.length - 1 || p.day % 5 === 0;
+                  return (
+                    <g key={p.day}>
+                      {showTick && (
+                        <text x={cx} y={chart.H - 8} textAnchor="middle" fill="rgba(255,255,255,0.42)" fontSize="10">
+                          {p.day}
+                        </text>
+                      )}
+                      {hoverDayIdx === i && <circle cx={cx} cy={cy} r="5" fill="#fff" stroke="#000" strokeWidth="2" />}
+                      <rect
+                        x={cx - 10}
+                        y={chart.padT}
+                        width="20"
+                        height={chart.H - chart.padT - chart.padB}
+                        fill="transparent"
+                        onMouseEnter={() => setHoverDayIdx(i)}
+                        onTouchStart={() => setHoverDayIdx(i)}
+                      />
+                    </g>
+                  );
+                })}
+
+                <text x={4} y={chart.padT + 10} fill="rgba(255,255,255,0.45)" fontSize="10">
+                  {formatBRLCompact(chart.maxVal)}
+                </text>
+                <text x={4} y={chart.H - chart.padB} fill="rgba(255,255,255,0.45)" fontSize="10">
+                  {formatBRLCompact(chart.minVal)}
+                </text>
+              </svg>
+            </div>
+          ) : (
+            <div className="mt-4 max-h-64 overflow-y-auto rounded-2xl border border-white/10 bg-black/40">
+              <table className="w-full text-left text-xs">
+                <thead className="sticky top-0 bg-zinc-950 text-[10px] uppercase text-zinc-400">
+                  <tr>
+                    <th className="px-3 py-2">Dia</th>
+                    <th className="px-3 py-2 text-right">Entradas</th>
+                    <th className="px-3 py-2 text-right">Saídas</th>
+                    <th className="px-3 py-2 text-right">Saldo Final</th>
+                    <th className="px-3 py-2 text-right">Tipo</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-white/[0.06] aureo-mono">
+                  {cashflow.daily_series
+                    .filter((d, idx) => idx === 0 || idx === cashflow.daily_series.length - 1 || d.inflow > 0 || d.outflow > 0)
+                    .map((d) => (
+                      <tr key={d.date}>
+                        <td className="px-3 py-2 text-zinc-200">{d.label}</td>
+                        <td className="px-3 py-2 text-right text-emerald-300">{d.inflow > 0 ? `+${formatBRL(d.inflow)}` : "—"}</td>
+                        <td className="px-3 py-2 text-right text-rose-300">{d.outflow > 0 ? `−${formatBRL(d.outflow)}` : "—"}</td>
+                        <td className={`px-3 py-2 text-right font-semibold ${d.balance < 0 ? "text-rose-300" : "text-white"}`}>
+                          {formatBRL(d.balance)}
+                        </td>
+                        <td className="px-3 py-2 text-right font-sans text-[11px] text-zinc-400">
+                          {d.is_projected ? "Projetado" : "Realizado"}
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
-      {/* DRE Gerencial & Provisão Tributária (Exclusivo PJ) */}
+      {/* DRE Gerencial & Provisão Tributária sem dupla contagem */}
       {scope === "PJ_ME" && pjDre && (
-        <div className="aureo-card p-5 sm:p-6 border-indigo-400/25">
+        <div className="aureo-card p-5 sm:p-6 border-indigo-400/25 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
               <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-indigo-300">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                <span>DRE Gerencial ME & Provisão Automática de Impostos</span>
+                <span>DRE Gerencial ME & Provisão Tributária (Sem Dupla Contagem)</span>
               </div>
               <h3 className="mt-1 text-lg font-semibold text-white">
                 Lucro Líquido Distribuível:{" "}
-                <span className="aureo-mono text-[#E8FF1F]">{formatBRL(pjDre.distributable_profit)}</span>
+                <span className="aureo-mono text-[#E8FF1F]">
+                  {maskMoney(formatBRL(pjDre.distributable_profit), hideValues)}
+                </span>
               </h3>
             </div>
             <span className="rounded-full bg-indigo-500/20 px-3 py-1 text-xs font-semibold text-indigo-200 aureo-mono">
@@ -469,13 +640,13 @@ export function CashFlowView({
             </span>
           </div>
 
-          <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 text-xs">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6 text-xs">
             <div className="rounded-2xl bg-black/40 p-3">
               <div className="text-zinc-400">Faturamento Mês</div>
               <div className="aureo-mono mt-1 font-semibold text-white">{formatBRL(pjDre.gross_revenue)}</div>
             </div>
             <div className="rounded-2xl bg-black/40 p-3">
-              <div className="text-zinc-400">(-) Provisão DAS</div>
+              <div className="text-zinc-400">(-) DAS Estimado</div>
               <div className="aureo-mono mt-1 font-semibold text-amber-300">{formatBRL(pjDre.das_provision)}</div>
             </div>
             <div className="rounded-2xl bg-black/40 p-3">
@@ -493,28 +664,31 @@ export function CashFlowView({
               <div className="aureo-mono mt-1 font-semibold text-zinc-200">{formatBRL(pjDre.pro_labore)}</div>
             </div>
             <div className="rounded-2xl border border-white/12 bg-white/[0.04] p-3">
-              <div className="text-zinc-400">Caixa Livre Pós-DAS</div>
-              <div
-                className={`aureo-mono mt-1 font-semibold ${
-                  pjDre.tax_coverage_ok ? "text-emerald-300" : "text-rose-300"
-                }`}
-              >
+              <div className="text-zinc-400">Caixa Livre Pós-Tributos</div>
+              <div className={`aureo-mono mt-1 font-semibold ${pjDre.tax_coverage_ok ? "text-emerald-300" : "text-rose-300"}`}>
                 {formatBRL(pjDre.free_cash_after_taxes)}
               </div>
+              {(pjDre.das_already_scheduled_or_paid || 0) > 0 && (
+                <div className="mt-0.5 text-[10px] text-zinc-400">
+                  Já pago/agend.: {formatBRLCompact(pjDre.das_already_scheduled_or_paid!)}
+                </div>
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {/* Cartões de Crédito & Faturas Parceladas */}
+      {/* Cartões de Crédito: Pagamento Integral, Parcial e Estorno */}
       <div className="aureo-card p-5 sm:p-6">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-zinc-400">
               <CreditCard className="h-3.5 w-3.5 text-[#E8FF1F]" />
-              <span>Cartões de Crédito & Parcelamentos ({scope === "PJ_ME" ? "PJ" : "PF"})</span>
+              <span>Cartões de Crédito & Faturas ({scope === "PJ_ME" ? "PJ" : "PF"})</span>
             </div>
-            <p className="text-xs text-zinc-400 mt-0.5">Faturas de {monthLabel} e limite comprometido com parcelas futuras</p>
+            <p className="text-xs text-zinc-400 mt-0.5">
+              Faturas de {monthLabel} com pagamento integral, parcial ou estorno seguro
+            </p>
           </div>
           <button
             type="button"
@@ -549,7 +723,6 @@ export function CashFlowView({
                   value={cardClosing}
                   onChange={(e) => setCardClosing(e.target.value)}
                   className="aureo-mono w-full rounded-xl border border-white/12 bg-zinc-900 px-2 py-2 text-xs text-white"
-                  title="Dia de fechamento"
                 />
                 <input
                   type="number"
@@ -558,7 +731,6 @@ export function CashFlowView({
                   value={cardDue}
                   onChange={(e) => setCardDue(e.target.value)}
                   className="aureo-mono w-full rounded-xl border border-white/12 bg-zinc-900 px-2 py-2 text-xs text-white"
-                  title="Dia de vencimento"
                 />
               </div>
             </div>
@@ -576,7 +748,11 @@ export function CashFlowView({
               <button type="submit" className="flex-1 rounded-xl bg-[#E8FF1F] py-2 text-xs font-semibold text-black cursor-pointer">
                 Criar
               </button>
-              <button type="button" onClick={() => setCardBrand(cardBrand === "Visa" ? "Mastercard" : "Visa")} className="rounded-xl border border-white/12 px-2 py-2 text-[10px] text-zinc-300 cursor-pointer">
+              <button
+                type="button"
+                onClick={() => setCardBrand(cardBrand === "Visa" ? "Mastercard" : "Visa")}
+                className="rounded-xl border border-white/12 px-2 py-2 text-[10px] text-zinc-300 cursor-pointer"
+              >
                 {cardBrand}
               </button>
             </div>
@@ -591,7 +767,7 @@ export function CashFlowView({
           ) : (
             cashflow.cards_summary.map((cs) => (
               <div key={cs.card.id} className="rounded-2xl border border-white/12 bg-black/45 p-4 space-y-3">
-                <div className="flex items-start justify-between gap-2">
+                <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
                     <div className="flex items-center gap-2">
                       <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: cs.card.accent_color }} />
@@ -602,21 +778,41 @@ export function CashFlowView({
                       Fecha dia {cs.card.closing_day} · Vence dia {cs.card.due_day}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     {cs.statement_pending > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handlePayStatement(cs.card.id)}
+                          className="rounded-xl bg-[#E8FF1F] px-2.5 py-1 text-[11px] font-semibold text-black cursor-pointer"
+                        >
+                          Pagar {formatBRL(cs.statement_pending)}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPartialCardId(partialCardId === cs.card.id ? null : cs.card.id);
+                            setPartialAmount(String(cs.statement_pending));
+                          }}
+                          className="rounded-xl border border-white/15 bg-white/5 px-2 py-1 text-[11px] text-zinc-300 hover:text-white cursor-pointer"
+                        >
+                          Parcial
+                        </button>
+                      </>
+                    )}
+                    {cs.statement_paid > 0 && (
                       <button
                         type="button"
-                        onClick={() => void handlePayStatement(cs.card.id)}
-                        className="rounded-xl bg-[#E8FF1F] px-2.5 py-1 text-[11px] font-semibold text-black cursor-pointer"
+                        onClick={() => void handleRefundStatement(cs.card.id)}
+                        title="Estornar pagamento desta fatura"
+                        className="flex items-center gap-1 rounded-xl border border-white/12 bg-white/5 px-2 py-1 text-[11px] text-zinc-300 hover:text-amber-200 cursor-pointer"
                       >
-                        Pagar {formatBRL(cs.statement_pending)}
+                        <RotateCcw className="h-3 w-3" /> Estornar
                       </button>
                     )}
                     <button
                       type="button"
-                      onClick={() => {
-                        void deleteCreditCard(cs.card.id).then(onRefresh);
-                      }}
+                      onClick={() => void deleteCreditCard(cs.card.id).then(onRefresh)}
                       aria-label="Excluir cartão"
                       className="rounded-lg p-1 text-zinc-500 hover:text-rose-300 cursor-pointer"
                     >
@@ -624,6 +820,28 @@ export function CashFlowView({
                     </button>
                   </div>
                 </div>
+
+                {partialCardId === cs.card.id && (
+                  <div className="flex items-center gap-2 rounded-xl border border-white/10 bg-zinc-900/90 p-2">
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="1"
+                      max={cs.statement_pending}
+                      value={partialAmount}
+                      onChange={(e) => setPartialAmount(e.target.value)}
+                      className="aureo-mono w-full rounded-lg border border-white/15 bg-black/50 px-2.5 py-1.5 text-xs text-white"
+                      placeholder="Valor parcial"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handlePayStatement(cs.card.id, Number(partialAmount))}
+                      className="shrink-0 rounded-lg bg-[#E8FF1F] px-3 py-1.5 text-[11px] font-semibold text-black cursor-pointer"
+                    >
+                      Confirmar
+                    </button>
+                  </div>
+                )}
 
                 <div className="flex items-baseline justify-between">
                   <div>
@@ -663,7 +881,7 @@ export function CashFlowView({
         </div>
       </div>
 
-      {/* Lista Previsto x Realizado de Contas a Pagar & Receber */}
+      {/* Contas a Pagar e Receber */}
       <div className="aureo-card p-5 sm:p-6">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-4">
           <div className="flex items-center gap-2">
@@ -704,7 +922,7 @@ export function CashFlowView({
                 <div className="flex items-center gap-3 min-w-0">
                   <button
                     type="button"
-                    onClick={() => void handleToggleStatus(it.id, it.status)}
+                    onClick={() => void handleToggleStatus(it)}
                     title={it.status === "paid" ? "Marcar como pendente" : "Confirmar pagamento/recebimento"}
                     className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border transition-colors cursor-pointer ${
                       it.status === "paid"
@@ -743,14 +961,22 @@ export function CashFlowView({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <span
-                    className={`aureo-mono text-sm font-semibold ${
+                    className={`aureo-mono text-sm font-semibold mr-1 ${
                       it.tx_type === "income" ? "text-[#E8FF1F]" : "text-white"
                     }`}
                   >
-                    {it.tx_type === "income" ? "+" : "−"} {formatBRL(it.amount)}
+                    {it.tx_type === "income" ? "+" : "−"} {maskMoney(formatBRL(it.amount), hideValues)}
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => onEditTransaction(it)}
+                    aria-label="Editar lançamento"
+                    className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white cursor-pointer"
+                  >
+                    <Edit3 className="h-3.5 w-3.5" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => void deleteTransaction(it.id).then(onRefresh)}

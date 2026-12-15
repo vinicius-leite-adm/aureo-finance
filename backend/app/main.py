@@ -1,11 +1,15 @@
 import calendar
 import hmac
 import json
+import mimetypes
+import re
+import shutil
 import uuid
 from datetime import date, datetime, timezone
+from pathlib import Path
 from typing import Any, Literal, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,8 +22,10 @@ from .config import (
     CORS_ORIGINS,
     FRONTEND_DIST_DIR,
     FRONTEND_PUBLIC_DIR,
+    MAX_UPLOAD_BYTES,
     N8N_WEBHOOK_SECRET,
     STATIC_FALLBACK_DIR,
+    VAULT_STORAGE_DIR,
 )
 from .database import get_db
 from .schemas import (
@@ -32,6 +38,7 @@ from .schemas import (
     CreditCardUpdate,
     FatorRSimulateRequest,
     GenerateRecurringRequest,
+    GoalContributeRequest,
     GoalCreate,
     GoalUpdate,
     LoginRequest,
@@ -41,11 +48,14 @@ from .schemas import (
     ProfileSettingsUpdate,
     RegisterRequest,
     ResetSampleDataRequest,
+    StatementImportCommitRequest,
     SyncBatchRequest,
     TransactionCreate,
     TransactionUpdate,
     TransferPjToPfRequest,
     VaultDocumentCreate,
+    VaultFolderCreate,
+    VaultFolderUpdate,
 )
 from .services.ai_categorizer import categorize_expense
 from .services.analytics import (
@@ -53,16 +63,20 @@ from .services.analytics import (
     calc_cashflow_live,
     calc_category_budgets,
     calc_emergency_fund,
+    calc_goals_reconciliation,
     calc_income_commitment,
     calc_monthly_projection,
     calc_pj_dre_and_tax_provision,
+    compute_card_due_date,
+    split_installments_cents,
 )
 from .services.fator_r import INSS_RATE, analyze_fator_r
+from .services.statement_importer import parse_bank_statement
 
 app = FastAPI(
     title="Áureo Finance API",
-    version="2.0.0",
-    description="API Financeira Offline-First com Separação PF/PJ, Fluxo de Caixa Vivo, Cartões, Orçamentos, Fator R e IA Anthropic",
+    version="3.0.0",
+    description="API Financeira Offline-First com Separação PF/PJ, Fluxo Vivo, Cofre Real com Upload, OFX/CSV e IA Anthropic",
 )
 
 app.add_middleware(
@@ -75,8 +89,16 @@ app.add_middleware(
 
 _USER_PUBLIC_COLS = (
     "id, email, name, company_name, cnpj, tax_regime, monthly_income_target, "
-    "emergency_months_pf, emergency_months_pj, pj_monthly_revenue_target, avatar_url, created_at"
+    "emergency_months_pf, emergency_months_pj, pj_monthly_revenue_target, avatar_url, "
+    "emergency_mode_pf, emergency_mode_pj, include_pro_labore_in_runway, is_demo_mode, created_at"
 )
+
+ALLOWED_VAULT_EXTENSIONS = {
+    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".xml", ".csv",
+    ".ofx", ".qfx", ".txt", ".doc", ".docx", ".xls", ".xlsx",
+}
+
+PF_DEFAULT_FOLDER_KEYS = {"irpf_prolabore", "pessoal_docs", "recibos_pf", "garantias_pf"}
 
 
 def _now_iso() -> str:
@@ -97,6 +119,38 @@ def _add_months(d: date, delta_months: int) -> date:
     mo = (total % 12) + 1
     max_d = calendar.monthrange(yr, mo)[1]
     return date(yr, mo, min(d.day, max_d))
+
+
+def _slugify(value: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "_", (value or "").strip().lower()).strip("_")
+    return cleaned[:40] or "pasta"
+
+
+def _human_file_size(size_bytes: int) -> str:
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{round(size_bytes / 1024)} KB"
+    return f"{size_bytes / (1024 * 1024):.1f} MB".replace(".", ",")
+
+
+def _safe_vault_path(storage_path: str) -> Optional[Path]:
+    if not storage_path:
+        return None
+    root = VAULT_STORAGE_DIR.resolve()
+    candidate = (root / storage_path).resolve()
+    if root not in candidate.parents and candidate != root:
+        return None
+    return candidate
+
+
+def _infer_doc_scope(doc: dict[str, Any], folder_scope_map: dict[str, str]) -> str:
+    if doc.get("scope") in ("PF", "PJ_ME"):
+        return doc["scope"]
+    fid = doc.get("folder_id")
+    if fid and str(fid) in folder_scope_map:
+        return folder_scope_map[str(fid)]
+    return "PF" if doc.get("folder_key") in PF_DEFAULT_FOLDER_KEYS else "PJ_ME"
 
 
 def _adjust_account_balance(db: Any, user_id: str, cost_center: str, account_id: Optional[str], delta: float, now: str) -> Optional[str]:
@@ -130,33 +184,73 @@ def _create_tx_for_user(db: Any, user_id: str, data: dict[str, Any]) -> tuple[di
     if existing:
         return existing, True
 
+    ext_ref = str(data.get("external_ref") or "").strip() or None
+    if ext_ref:
+        existing_ext = db.fetchone(
+            "SELECT * FROM transactions WHERE external_ref = %s AND user_id = %s AND deleted_at IS NULL",
+            (ext_ref, user_id),
+        )
+        if existing_ext:
+            return existing_ext, True
+
     now = _now_iso()
     occ_str = str(data.get("occurred_on") or date.today().isoformat())[:10]
-    due_str = str(data.get("due_date") or occ_str)[:10]
+    try:
+        occ_date = date.fromisoformat(occ_str)
+    except Exception:
+        occ_date = date.today()
+        occ_str = occ_date.isoformat()
+
+    raw_due = data.get("due_date")
+    due_str = str(raw_due)[:10] if raw_due else occ_str
+    raw_card_id = data.get("credit_card_id")
+    card_id = raw_card_id if (raw_card_id and _is_valid_uuid(raw_card_id)) else None
+    card_row = db.fetchone("SELECT * FROM credit_cards WHERE id = %s AND user_id = %s", (card_id, user_id)) if card_id else None
+    if not card_row:
+        card_id = None
+
+    computed_stmt_month = None
+    if card_row and (not raw_due or str(raw_due)[:10] == occ_str):
+        due_dt, computed_stmt_month = compute_card_due_date(
+            occ_date, int(card_row.get("closing_day") or 20), int(card_row.get("due_day") or 28)
+        )
+        due_str = due_dt.isoformat()
+
     try:
         base_due = date.fromisoformat(due_str)
     except Exception:
-        base_due = date.today()
+        base_due = occ_date
         due_str = base_due.isoformat()
 
     installment_total = max(1, min(24, int(data.get("installment_total") or 1)))
-    raw_card_id = data.get("credit_card_id")
-    card_id = raw_card_id if (raw_card_id and _is_valid_uuid(raw_card_id)) else None
     cost_center = "PJ_ME" if data.get("cost_center") == "PJ_ME" else "PF"
     tx_type = data.get("tx_type", "expense")
     total_amount = round(float(data["amount"]), 2)
     ai_raw = data.get("ai_raw")
 
+    # Dedutibilidade fiscal ME só se aplica a despesas reais da PJ_ME
+    is_deductible_me = bool(data.get("is_deductible_me", False)) and cost_center == "PJ_ME" and tx_type == "expense"
+    budget_bucket = str(data.get("budget_bucket") or "")[:32]
+    transfer_group_id = str(data.get("transfer_group_id") or "") or None
+    needs_review = bool(data.get("needs_review", False))
+    is_adjustment = bool(data.get("is_adjustment", False))
+
     if installment_total == 1:
         tx_id = str(uuid.uuid4())
         tx_status = "pending" if data.get("status") == "pending" else "paid"
-        # Cartão de crédito novo por padrão entra na fatura como pendente salvo indicação explícita
-        if card_id and "status" not in data:
+        if card_id and data.get("status") is None:
             tx_status = "pending"
+
+        paid_on = (str(data.get("paid_on") or occ_str)[:10]) if tx_status == "paid" else None
+        comp_month = str(data.get("competence_month") or occ_str[:7])[:7]
+        stmt_month = (str(data.get("card_statement_month") or computed_stmt_month or due_str[:7])[:7]) if card_id else None
+
         acc_id = None
         if tx_status == "paid":
             delta = total_amount if tx_type == "income" else (-total_amount if tx_type == "expense" else 0.0)
             acc_id = _adjust_account_balance(db, user_id, cost_center, data.get("account_id"), delta, now)
+        elif data.get("account_id") and _is_valid_uuid(data["account_id"]):
+            acc_id = data["account_id"]
         else:
             acc = db.fetchone("SELECT id FROM accounts WHERE user_id = %s AND scope = %s LIMIT 1", (user_id, cost_center))
             acc_id = acc["id"] if acc else None
@@ -168,8 +262,18 @@ def _create_tx_for_user(db: Any, user_id: str, data: dict[str, Any]) -> tuple[di
                 subcategory, cost_center, payment_method, is_fixed, is_recurring, recurrence_day,
                 is_deductible_me, status, due_date, credit_card_id, installment_group_id,
                 installment_number, installment_total, source, ai_confidence, ai_rationale,
-                ai_raw, occurred_on, created_at, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ai_raw, occurred_on, competence_month, paid_on, transfer_group_id,
+                card_statement_month, needs_review, is_adjustment, external_ref, budget_bucket,
+                created_at, updated_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s
+            )
             """,
             (
                 tx_id,
@@ -186,7 +290,7 @@ def _create_tx_for_user(db: Any, user_id: str, data: dict[str, Any]) -> tuple[di
                 bool(data.get("is_fixed", False)),
                 bool(data.get("is_recurring", False)),
                 data.get("recurrence_day"),
-                bool(data.get("is_deductible_me", False)),
+                is_deductible_me,
                 tx_status,
                 due_str,
                 card_id,
@@ -198,6 +302,14 @@ def _create_tx_for_user(db: Any, user_id: str, data: dict[str, Any]) -> tuple[di
                 data.get("ai_rationale", ""),
                 json.dumps(ai_raw, ensure_ascii=False) if ai_raw else None,
                 occ_str,
+                comp_month,
+                paid_on,
+                transfer_group_id,
+                stmt_month,
+                needs_review,
+                is_adjustment,
+                ext_ref,
+                budget_bucket,
                 now,
                 now,
             ),
@@ -205,14 +317,12 @@ def _create_tx_for_user(db: Any, user_id: str, data: dict[str, Any]) -> tuple[di
         created = db.fetchone("SELECT * FROM transactions WHERE id = %s", (tx_id,))
         return created, False  # type: ignore
 
-    # Compra parcelada (installment_total > 1): gera N parcelas mensais consecutivas
+    # Compra parcelada (installment_total > 1): divide em centavos exatos garantindo soma == total_amount
     group_id = str(uuid.uuid4())
-    per_parcel = round(total_amount / installment_total, 2)
-    remainder = round(total_amount - (per_parcel * installment_total), 2)
+    parcels = split_installments_cents(total_amount, installment_total)
     first_tx_id = None
 
-    for idx in range(1, installment_total + 1):
-        parcel_amt = round(per_parcel + (remainder if idx == installment_total else 0.0), 2)
+    for idx, parcel_amt in enumerate(parcels, start=1):
         parcel_due = _add_months(base_due, idx - 1).isoformat()
         parcel_status = (
             "paid"
@@ -226,8 +336,16 @@ def _create_tx_for_user(db: Any, user_id: str, data: dict[str, Any]) -> tuple[di
         if parcel_status == "paid":
             delta = parcel_amt if tx_type == "income" else (-parcel_amt if tx_type == "expense" else 0.0)
             acc_id = _adjust_account_balance(db, user_id, cost_center, data.get("account_id"), delta, now)
+        elif data.get("account_id") and _is_valid_uuid(data["account_id"]):
+            acc_id = data["account_id"]
+
         parcel_mut = mut_id if idx == 1 else f"{mut_id}-p{idx}"
+        parcel_ext = ext_ref if (idx == 1 and ext_ref) else None
         desc_label = f"{data['description']} ({idx}/{installment_total})"
+        parcel_occ = occ_str if idx == 1 else parcel_due
+        parcel_paid_on = parcel_occ if parcel_status == "paid" else None
+        parcel_stmt = parcel_due[:7] if card_id else None
+
         db.execute(
             """
             INSERT INTO transactions (
@@ -235,8 +353,18 @@ def _create_tx_for_user(db: Any, user_id: str, data: dict[str, Any]) -> tuple[di
                 subcategory, cost_center, payment_method, is_fixed, is_recurring, recurrence_day,
                 is_deductible_me, status, due_date, credit_card_id, installment_group_id,
                 installment_number, installment_total, source, ai_confidence, ai_rationale,
-                ai_raw, occurred_on, created_at, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ai_raw, occurred_on, competence_month, paid_on, transfer_group_id,
+                card_statement_month, needs_review, is_adjustment, external_ref, budget_bucket,
+                created_at, updated_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s
+            )
             """,
             (
                 tx_id,
@@ -253,7 +381,7 @@ def _create_tx_for_user(db: Any, user_id: str, data: dict[str, Any]) -> tuple[di
                 False,
                 False,
                 base_due.day,
-                bool(data.get("is_deductible_me", False)),
+                is_deductible_me,
                 parcel_status,
                 parcel_due,
                 card_id,
@@ -264,7 +392,15 @@ def _create_tx_for_user(db: Any, user_id: str, data: dict[str, Any]) -> tuple[di
                 data.get("ai_confidence"),
                 data.get("ai_rationale", ""),
                 json.dumps(ai_raw, ensure_ascii=False) if ai_raw else None,
-                parcel_due,
+                parcel_occ,
+                parcel_due[:7],
+                parcel_paid_on,
+                transfer_group_id,
+                parcel_stmt,
+                needs_review,
+                is_adjustment,
+                parcel_ext,
+                budget_bucket,
                 now,
                 now,
             ),
@@ -279,7 +415,7 @@ def health():
     db = get_db()
     return {
         "status": "ok",
-        "version": "2.0.0",
+        "version": "3.0.0",
         "db_engine": db.engine_name,
         "anthropic_configured": bool(ANTHROPIC_API_KEY),
         "timestamp": _now_iso(),
@@ -304,8 +440,9 @@ def register(req: RegisterRequest):
         INSERT INTO users (
             id, email, name, password_hash, company_name, cnpj, tax_regime,
             monthly_income_target, emergency_months_pf, emergency_months_pj,
-            pj_monthly_revenue_target, avatar_url, created_at
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            pj_monthly_revenue_target, avatar_url, emergency_mode_pf, emergency_mode_pj,
+            include_pro_labore_in_runway, is_demo_mode, created_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             user_id,
@@ -320,6 +457,10 @@ def register(req: RegisterRequest):
             4,
             22000.0,
             "",
+            "months",
+            "months",
+            True,
+            True,
             now,
         ),
     )
@@ -336,6 +477,7 @@ def login(req: LoginRequest):
     user_row = db.fetchone("SELECT * FROM users WHERE email = %s", (email,))
     if not user_row or not verify_password(req.password, user_row["password_hash"]):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="E-mail ou senha inválidos")
+    db.ensure_v3_vault_folders(user_row["id"])
     token = create_jwt(user_row["id"], email, remember_me=req.remember_me)
     safe_user = {k: v for k, v in user_row.items() if k != "password_hash"}
     return {"access_token": token, "token_type": "bearer", "user": safe_user}
@@ -401,24 +543,69 @@ def update_profile_settings(req: ProfileSettingsUpdate, user: dict[str, Any] = D
     return {"user": updated_user}
 
 
+@app.get("/api/profile/export")
+def export_profile_json(user: dict[str, Any] = Depends(get_current_user)):
+    db = get_db()
+    uid = user["id"]
+    vault_docs = db.fetchall("SELECT * FROM vault_documents WHERE user_id = %s ORDER BY created_at DESC", (uid,))
+    for d in vault_docs:
+        d.pop("storage_path", None)
+    return {
+        "exported_at": _now_iso(),
+        "version": "3.0.0",
+        "user": user,
+        "accounts": db.fetchall("SELECT * FROM accounts WHERE user_id = %s ORDER BY scope ASC, name ASC", (uid,)),
+        "credit_cards": db.fetchall("SELECT * FROM credit_cards WHERE user_id = %s ORDER BY created_at ASC", (uid,)),
+        "transactions": db.fetchall("SELECT * FROM transactions WHERE user_id = %s AND deleted_at IS NULL ORDER BY occurred_on DESC", (uid,)),
+        "goals": db.fetchall("SELECT * FROM goals WHERE user_id = %s ORDER BY priority ASC", (uid,)),
+        "goal_contributions": db.fetchall("SELECT * FROM goal_contributions WHERE user_id = %s ORDER BY created_at DESC", (uid,)),
+        "category_budgets": db.fetchall("SELECT * FROM category_budgets WHERE user_id = %s ORDER BY category ASC", (uid,)),
+        "me_monthly_records": db.fetchall("SELECT * FROM me_monthly_records WHERE user_id = %s ORDER BY competence_month ASC", (uid,)),
+        "vault_folders": db.fetchall("SELECT * FROM vault_folders WHERE user_id = %s ORDER BY scope ASC, sort_order ASC", (uid,)),
+        "vault_documents": vault_docs,
+        "account_adjustments": db.fetchall("SELECT * FROM account_adjustments WHERE user_id = %s ORDER BY created_at DESC", (uid,)),
+    }
+
+
 @app.post("/api/profile/reset-sample-data")
 def reset_sample_data(req: ResetSampleDataRequest, user: dict[str, Any] = Depends(get_current_user)):
     if req.confirm_text.strip().upper() != "ZERAR":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Digite ZERAR para confirmar a limpeza.")
     db = get_db()
     uid = user["id"]
-    for tbl in ("vault_documents", "transactions", "credit_cards", "category_budgets", "goals", "me_monthly_records", "balance_snapshots", "accounts"):
-        db.execute(f"DELETE FROM {tbl} WHERE user_id = %s", (uid,))
-    now = _now_iso()
-    db.execute(
-        "INSERT INTO accounts (id, user_id, scope, name, account_type, balance, currency, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-        (str(uuid.uuid4()), uid, "PF", "Conta Principal PF", "checking", 0.0, "BRL", now),
-    )
-    db.execute(
-        "INSERT INTO accounts (id, user_id, scope, name, account_type, balance, currency, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-        (str(uuid.uuid4()), uid, "PJ_ME", "Conta Principal PJ/ME", "pj_me", 0.0, "BRL", now),
-    )
-    return {"ok": True}
+    with db.transaction() as tx_db:
+        for tbl in (
+            "goal_contributions",
+            "account_adjustments",
+            "vault_documents",
+            "vault_folders",
+            "transactions",
+            "credit_cards",
+            "category_budgets",
+            "goals",
+            "me_monthly_records",
+            "balance_snapshots",
+            "accounts",
+        ):
+            tx_db.execute(f"DELETE FROM {tbl} WHERE user_id = %s", (uid,))
+
+        now = _now_iso()
+        tx_db.execute(
+            "INSERT INTO accounts (id, user_id, scope, name, account_type, balance, currency, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            (str(uuid.uuid4()), uid, "PF", "Conta Principal PF", "checking", 0.0, "BRL", now),
+        )
+        tx_db.execute(
+            "INSERT INTO accounts (id, user_id, scope, name, account_type, balance, currency, updated_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+            (str(uuid.uuid4()), uid, "PJ_ME", "Conta Principal PJ/ME", "pj_me", 0.0, "BRL", now),
+        )
+        tx_db.execute("UPDATE users SET is_demo_mode = %s WHERE id = %s", (False, uid))
+
+    # Remove uploads binários do usuário no disco e recria pastas vazias padrão
+    user_dir = (VAULT_STORAGE_DIR / uid).resolve()
+    if VAULT_STORAGE_DIR.resolve() in user_dir.parents and user_dir.exists():
+        shutil.rmtree(user_dir, ignore_errors=True)
+    db.ensure_v3_vault_folders(uid, force=True)
+    return {"ok": True, "is_demo_mode": False}
 
 
 @app.get("/api/dashboard")
@@ -431,7 +618,7 @@ def get_dashboard(
     uid = user["id"]
     target_month = month if (month and len(month) == 7 and month[4] == "-") else date.today().strftime("%Y-%m")
 
-    all_accounts = db.fetchall("SELECT * FROM accounts WHERE user_id = %s", (uid,))
+    all_accounts = db.fetchall("SELECT * FROM accounts WHERE user_id = %s ORDER BY scope ASC, name ASC", (uid,))
     scoped_accounts = [
         a for a in all_accounts
         if (a.get("scope") or ("PJ_ME" if a["account_type"] == "pj_me" else "PF")) == scope
@@ -448,30 +635,69 @@ def get_dashboard(
     all_cards = db.fetchall("SELECT * FROM credit_cards WHERE user_id = %s ORDER BY created_at ASC", (uid,))
     scoped_cards = [c for c in all_cards if (c.get("scope") or "PF") == scope]
     all_budgets = db.fetchall("SELECT * FROM category_budgets WHERE user_id = %s ORDER BY category ASC", (uid,))
+
+    all_folders = db.fetchall("SELECT * FROM vault_folders WHERE user_id = %s ORDER BY sort_order ASC, created_at ASC", (uid,))
+    folder_scope_map = {str(f["id"]): f["scope"] for f in all_folders}
     all_vault_docs = db.fetchall("SELECT * FROM vault_documents WHERE user_id = %s ORDER BY created_at DESC", (uid,))
     scoped_vault_docs = [
-        d for d in all_vault_docs
-        if (d.get("scope") or ("PF" if d["folder_key"] in ("irpf_prolabore", "pessoal_docs", "recibos_pf", "garantias_pf") else "PJ_ME")) == scope
+        {**{k: v for k, v in d.items() if k != "storage_path"}, "has_file": bool(d.get("storage_path"))}
+        for d in all_vault_docs
+        if _infer_doc_scope(d, folder_scope_map) == scope
     ]
+    doc_counts_by_folder: dict[str, int] = {}
+    doc_counts_by_slug: dict[str, int] = {}
+    for d in scoped_vault_docs:
+        if d.get("folder_id"):
+            doc_counts_by_folder[str(d["folder_id"])] = doc_counts_by_folder.get(str(d["folder_id"]), 0) + 1
+        fk = str(d.get("folder_key") or "")
+        if fk:
+            doc_counts_by_slug[fk] = doc_counts_by_slug.get(fk, 0) + 1
 
-    bento = build_bento_data(snapshots, scoped_txs, scoped_goals, scoped_accounts, scope=scope)
+    scoped_folders = []
+    for f in all_folders:
+        if f["scope"] == scope:
+            fid_str = str(f["id"])
+            item = dict(f)
+            item["doc_count"] = doc_counts_by_folder.get(fid_str, doc_counts_by_slug.get(f["slug"], 0))
+            scoped_folders.append(item)
+
+    budgets = calc_category_budgets(scoped_txs, all_budgets, month=target_month, scope=scope)
+    emergency_fund = calc_emergency_fund(scoped_txs, scoped_goals, scoped_accounts, me_records, user, scope=scope)
+    goals_reconciliation = calc_goals_reconciliation(scoped_goals, scoped_accounts, scope=scope)
+    reserved_liquid = float(goals_reconciliation.get("reserved_liquid_total") or 0.0)
+    unspent_essential = float((budgets.get("summary") or {}).get("unspent_essential_budget") or 0.0)
+
+    cashflow = calc_cashflow_live(
+        scoped_txs,
+        scoped_accounts,
+        scoped_cards,
+        month=target_month,
+        scope=scope,
+        reserved_liquid_total=reserved_liquid,
+        unspent_essential_budget=unspent_essential,
+    )
+    bento = build_bento_data(snapshots, scoped_txs, scoped_goals, scoped_accounts, scope=scope, month=target_month)
     fator_r = analyze_fator_r(me_records)
     commitment = calc_income_commitment(scoped_txs, me_records, user, scope=scope, month=target_month)
     projection = calc_monthly_projection(scoped_txs, scoped_goals, user, scope=scope)
-    cashflow = calc_cashflow_live(scoped_txs, scoped_accounts, scoped_cards, month=target_month, scope=scope)
-    budgets = calc_category_budgets(scoped_txs, all_budgets, month=target_month, scope=scope)
-    emergency_fund = calc_emergency_fund(scoped_txs, scoped_goals, scoped_accounts, user, scope=scope)
     pj_dre = calc_pj_dre_and_tax_provision(all_txs, me_records, fator_r, all_accounts, month=target_month) if scope == "PJ_ME" else None
+    acc_adjustments = db.fetchall("SELECT * FROM account_adjustments WHERE user_id = %s ORDER BY created_at DESC LIMIT 20", (uid,))
+    pending_review_count = sum(1 for t in scoped_txs if t.get("needs_review"))
 
     return {
         "scope": scope,
         "month": target_month,
         "user": user,
+        "is_demo_mode": bool(user.get("is_demo_mode", True)),
+        "pending_review_count": pending_review_count,
         "accounts": scoped_accounts,
+        "all_accounts": all_accounts,
+        "account_adjustments": acc_adjustments,
         "bento": bento,
         "cashflow": cashflow,
         "budgets": budgets,
         "emergency_fund": emergency_fund,
+        "goals_reconciliation": goals_reconciliation,
         "pj_dre": pj_dre,
         "fator_r": fator_r,
         "commitment": commitment,
@@ -479,6 +705,7 @@ def get_dashboard(
         "goals": scoped_goals,
         "transactions": scoped_txs,
         "credit_cards": scoped_cards,
+        "vault_folders": scoped_folders,
         "vault_documents": scoped_vault_docs,
     }
 
@@ -492,7 +719,8 @@ def list_accounts(
     rows = db.fetchall("SELECT * FROM accounts WHERE user_id = %s ORDER BY scope ASC, name ASC", (user["id"],))
     if scope:
         rows = [a for a in rows if (a.get("scope") or ("PJ_ME" if a["account_type"] == "pj_me" else "PF")) == scope]
-    return {"items": rows}
+    adjustments = db.fetchall("SELECT * FROM account_adjustments WHERE user_id = %s ORDER BY created_at DESC LIMIT 30", (user["id"],))
+    return {"items": rows, "adjustments": adjustments}
 
 
 @app.post("/api/accounts", status_code=status.HTTP_201_CREATED)
@@ -516,10 +744,26 @@ def update_account(acc_id: str, req: AccountUpdate, user: dict[str, Any] = Depen
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conta não encontrada")
     updates = req.model_dump(exclude_unset=True)
+    reason = str(updates.pop("adjustment_reason", None) or "Ajuste manual de saldo")[:160]
     if updates:
-        updates["updated_at"] = _now_iso()
-        sets = ", ".join(f"{k} = %s" for k in updates)
-        db.execute(f"UPDATE accounts SET {sets} WHERE id = %s AND user_id = %s", tuple(updates.values()) + (acc_id, user["id"]))
+        now = _now_iso()
+        updates["updated_at"] = now
+        with db.transaction() as tx_db:
+            if "balance" in updates:
+                prev_bal = round(float(existing["balance"]), 2)
+                new_bal = round(float(updates["balance"]), 2)
+                updates["balance"] = new_bal
+                delta = round(new_bal - prev_bal, 2)
+                if delta != 0:
+                    tx_db.execute(
+                        """
+                        INSERT INTO account_adjustments (id, user_id, account_id, previous_balance, new_balance, delta, reason, created_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (str(uuid.uuid4()), user["id"], acc_id, prev_bal, new_bal, delta, reason, now),
+                    )
+            sets = ", ".join(f"{k} = %s" for k in updates)
+            tx_db.execute(f"UPDATE accounts SET {sets} WHERE id = %s AND user_id = %s", tuple(updates.values()) + (acc_id, user["id"]))
     return {"account": db.fetchone("SELECT * FROM accounts WHERE id = %s", (acc_id,))}
 
 
@@ -531,6 +775,8 @@ def delete_account(acc_id: str, user: dict[str, Any] = Depends(get_current_user)
     existing = db.fetchone("SELECT id FROM accounts WHERE id = %s AND user_id = %s", (acc_id, user["id"]))
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conta não encontrada")
+    db.execute("UPDATE transactions SET account_id = NULL WHERE account_id = %s AND user_id = %s", (acc_id, user["id"]))
+    db.execute("UPDATE goals SET linked_account_id = NULL WHERE linked_account_id = %s AND user_id = %s", (acc_id, user["id"]))
     db.execute("DELETE FROM accounts WHERE id = %s AND user_id = %s", (acc_id, user["id"]))
     return {"deleted": True, "id": acc_id}
 
@@ -598,20 +844,149 @@ def pay_card_statement(card_id: str, req: PayStatementRequest, user: dict[str, A
     card = db.fetchone("SELECT * FROM credit_cards WHERE id = %s AND user_id = %s", (card_id, user["id"]))
     if not card:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cartão não encontrado")
+
     txs = db.fetchall(
-        "SELECT * FROM transactions WHERE user_id = %s AND credit_card_id = %s AND status = %s AND deleted_at IS NULL",
+        "SELECT * FROM transactions WHERE user_id = %s AND credit_card_id = %s AND status = %s AND deleted_at IS NULL ORDER BY COALESCE(due_date, occurred_on) ASC, created_at ASC",
         (user["id"], card_id, "pending"),
     )
-    to_pay = [t for t in txs if str(t.get("due_date") or t["occurred_on"])[:7] == req.month]
+    to_pay = [t for t in txs if str(t.get("card_statement_month") or t.get("due_date") or t["occurred_on"])[:7] == req.month]
+    total_open = round(sum(float(t["amount"]) for t in to_pay), 2)
+    req_amount = getattr(req, "amount", None)
+    target_pay = round(min(float(req_amount), total_open), 2) if (req_amount is not None and float(req_amount) > 0) else total_open
+    if target_pay <= 0 or total_open <= 0:
+        return {"paid_count": 0, "paid_amount": 0.0, "remaining_amount": total_open, "month": req.month}
+
     now = _now_iso()
-    paid_amount = 0.0
-    for t in to_pay:
-        amt = float(t["amount"])
-        paid_amount += amt
-        db.execute("UPDATE transactions SET status = %s, updated_at = %s WHERE id = %s", ("paid", now, t["id"]))
-    if paid_amount > 0:
-        _adjust_account_balance(db, user["id"], card["scope"], None, -paid_amount, now)
-    return {"paid_count": len(to_pay), "paid_amount": round(paid_amount, 2), "month": req.month}
+    today_iso = date.today().isoformat()
+    remaining_to_pay = target_pay
+    paid_count = 0
+    actual_paid = 0.0
+
+    with db.transaction() as tx_db:
+        for t in to_pay:
+            if remaining_to_pay <= 0.009:
+                break
+            amt = round(float(t["amount"]), 2)
+            if amt <= remaining_to_pay + 0.009:
+                tx_db.execute(
+                    "UPDATE transactions SET status = %s, paid_on = %s, updated_at = %s WHERE id = %s",
+                    ("paid", today_iso, now, t["id"]),
+                )
+                actual_paid = round(actual_paid + amt, 2)
+                remaining_to_pay = round(remaining_to_pay - amt, 2)
+                paid_count += 1
+            else:
+                # Pagamento parcial: divide item sem duplicar despesa nem distorcer orçamento
+                paid_part = round(remaining_to_pay, 2)
+                rest_part = round(amt - paid_part, 2)
+                tx_db.execute(
+                    "UPDATE transactions SET amount = %s, status = %s, paid_on = %s, updated_at = %s WHERE id = %s",
+                    (paid_part, "paid", today_iso, now, t["id"]),
+                )
+                rest_id = str(uuid.uuid4())
+                tx_db.execute(
+                    """
+                    INSERT INTO transactions (
+                        id, user_id, account_id, client_mutation_id, description, amount, tx_type, category,
+                        subcategory, cost_center, payment_method, is_fixed, is_recurring, recurrence_day,
+                        is_deductible_me, status, due_date, credit_card_id, installment_group_id,
+                        installment_number, installment_total, source, ai_confidence, ai_rationale,
+                        ai_raw, occurred_on, competence_month, paid_on, transfer_group_id,
+                        card_statement_month, needs_review, is_adjustment, external_ref, budget_bucket,
+                        created_at, updated_at
+                    ) VALUES (
+                        %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s, %s, %s, %s,
+                        %s, %s
+                    )
+                    """,
+                    (
+                        rest_id,
+                        user["id"],
+                        t.get("account_id"),
+                        f"part-{uuid.uuid4()}",
+                        t["description"],
+                        rest_part,
+                        t["tx_type"],
+                        t["category"],
+                        "Saldo remanescente da fatura",
+                        t["cost_center"],
+                        t["payment_method"],
+                        t.get("is_fixed", False),
+                        t.get("is_recurring", False),
+                        t.get("recurrence_day"),
+                        t.get("is_deductible_me", False),
+                        "pending",
+                        t.get("due_date"),
+                        t.get("credit_card_id"),
+                        t.get("installment_group_id"),
+                        t.get("installment_number"),
+                        t.get("installment_total"),
+                        t.get("source", "manual"),
+                        t.get("ai_confidence"),
+                        t.get("ai_rationale", ""),
+                        None,
+                        t["occurred_on"],
+                        t.get("competence_month") or str(t["occurred_on"])[:7],
+                        None,
+                        None,
+                        t.get("card_statement_month") or req.month,
+                        bool(t.get("needs_review", False)),
+                        False,
+                        None,
+                        t.get("budget_bucket", ""),
+                        now,
+                        now,
+                    ),
+                )
+                actual_paid = round(actual_paid + paid_part, 2)
+                remaining_to_pay = 0.0
+                paid_count += 1
+
+        if actual_paid > 0:
+            _adjust_account_balance(tx_db, user["id"], card["scope"], getattr(req, "account_id", None), -actual_paid, now)
+
+    return {
+        "paid_count": paid_count,
+        "paid_amount": round(actual_paid, 2),
+        "remaining_amount": round(max(0.0, total_open - actual_paid), 2),
+        "month": req.month,
+    }
+
+
+@app.post("/api/credit-cards/{card_id}/refund-statement")
+def refund_card_statement(card_id: str, req: PayStatementRequest, user: dict[str, Any] = Depends(get_current_user)):
+    if not _is_valid_uuid(card_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cartão não encontrado")
+    db = get_db()
+    card = db.fetchone("SELECT * FROM credit_cards WHERE id = %s AND user_id = %s", (card_id, user["id"]))
+    if not card:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Cartão não encontrado")
+
+    txs = db.fetchall(
+        "SELECT * FROM transactions WHERE user_id = %s AND credit_card_id = %s AND status = %s AND deleted_at IS NULL",
+        (user["id"], card_id, "paid"),
+    )
+    to_refund = [t for t in txs if str(t.get("card_statement_month") or t.get("due_date") or t["occurred_on"])[:7] == req.month]
+    if not to_refund:
+        return {"refunded_count": 0, "refunded_amount": 0.0, "month": req.month}
+
+    now = _now_iso()
+    refunded_amount = round(sum(float(t["amount"]) for t in to_refund), 2)
+    with db.transaction() as tx_db:
+        for t in to_refund:
+            tx_db.execute(
+                "UPDATE transactions SET status = %s, paid_on = %s, updated_at = %s WHERE id = %s",
+                ("pending", None, now, t["id"]),
+            )
+        if refunded_amount > 0:
+            _adjust_account_balance(tx_db, user["id"], card["scope"], getattr(req, "account_id", None), refunded_amount, now)
+
+    return {"refunded_count": len(to_refund), "refunded_amount": refunded_amount, "month": req.month}
 
 
 @app.get("/api/budgets")
@@ -671,6 +1046,7 @@ def list_transactions(
     fixed_only: bool = Query(default=False),
     tx_status: Optional[str] = Query(default=None, alias="status"),
     source: Optional[str] = Query(default=None),
+    needs_review: Optional[bool] = Query(default=None),
     q: Optional[str] = Query(default=None),
     user: dict[str, Any] = Depends(get_current_user),
 ):
@@ -689,6 +1065,8 @@ def list_transactions(
         rows = [r for r in rows if r["is_fixed"] or r["is_recurring"]]
     if source:
         rows = [r for r in rows if r["source"] == source]
+    if needs_review is not None:
+        rows = [r for r in rows if bool(r.get("needs_review")) == needs_review]
     if q:
         ql = q.strip().lower()
         rows = [
@@ -701,7 +1079,8 @@ def list_transactions(
 @app.post("/api/transactions", status_code=status.HTTP_201_CREATED)
 def create_transaction(req: TransactionCreate, user: dict[str, Any] = Depends(get_current_user)):
     db = get_db()
-    tx, already = _create_tx_for_user(db, user["id"], req.model_dump())
+    with db.transaction() as tx_db:
+        tx, already = _create_tx_for_user(tx_db, user["id"], req.model_dump())
     return {"transaction": tx, "already_synced": already}
 
 
@@ -713,50 +1092,57 @@ def transfer_pj_to_pf(req: TransferPjToPfRequest, user: dict[str, Any] = Depends
     label_pj = "Transferência Pró-Labore → PF" if is_pro else "Distribuição de Lucros → PF"
     label_pf = "Pró-Labore Recebido (ME)" if is_pro else "Distribuição de Lucros Recebida (ME)"
     cat = "Pró-Labore" if is_pro else "Distribuição de Lucros"
+    group_id = str(uuid.uuid4())
+    rday = date.fromisoformat(occ).day
 
-    pj_tx, _ = _create_tx_for_user(
-        db,
-        user["id"],
-        {
-            "description": label_pj,
-            "amount": req.amount,
-            "tx_type": "expense",
-            "category": cat,
-            "subcategory": req.notes or "Retirada Sócia",
-            "cost_center": "PJ_ME",
-            "payment_method": "pix",
-            "is_fixed": is_pro,
-            "is_recurring": True,
-            "recurrence_day": date.fromisoformat(occ).day,
-            "is_deductible_me": is_pro,
-            "status": "paid",
-            "due_date": occ,
-            "occurred_on": occ,
-            "source": "manual",
-        },
-    )
-    pf_tx, _ = _create_tx_for_user(
-        db,
-        user["id"],
-        {
-            "description": label_pf,
-            "amount": req.amount,
-            "tx_type": "income",
-            "category": cat,
-            "subcategory": req.notes or ("Isento IR" if not is_pro else "Salário Sócio"),
-            "cost_center": "PF",
-            "payment_method": "pix",
-            "is_fixed": is_pro,
-            "is_recurring": True,
-            "recurrence_day": date.fromisoformat(occ).day,
-            "is_deductible_me": False,
-            "status": "paid",
-            "due_date": occ,
-            "occurred_on": occ,
-            "source": "manual",
-        },
-    )
-    return {"ok": True, "pj_transaction": pj_tx, "pf_transaction": pf_tx}
+    with db.transaction() as tx_db:
+        pj_tx, _ = _create_tx_for_user(
+            tx_db,
+            user["id"],
+            {
+                "description": label_pj,
+                "amount": req.amount,
+                "tx_type": "expense",
+                "category": cat,
+                "subcategory": req.notes or "Retirada Sócia",
+                "cost_center": "PJ_ME",
+                "payment_method": "pix",
+                "is_fixed": is_pro,
+                "is_recurring": True,
+                "recurrence_day": rday,
+                "is_deductible_me": is_pro,
+                "status": "paid",
+                "due_date": occ,
+                "occurred_on": occ,
+                "paid_on": occ,
+                "transfer_group_id": group_id,
+                "source": "manual",
+            },
+        )
+        pf_tx, _ = _create_tx_for_user(
+            tx_db,
+            user["id"],
+            {
+                "description": label_pf,
+                "amount": req.amount,
+                "tx_type": "income",
+                "category": cat,
+                "subcategory": req.notes or ("Isento IR" if not is_pro else "Salário Sócio"),
+                "cost_center": "PF",
+                "payment_method": "pix",
+                "is_fixed": is_pro,
+                "is_recurring": True,
+                "recurrence_day": rday,
+                "is_deductible_me": False,
+                "status": "paid",
+                "due_date": occ,
+                "occurred_on": occ,
+                "paid_on": occ,
+                "transfer_group_id": group_id,
+                "source": "manual",
+            },
+        )
+    return {"ok": True, "transfer_group_id": group_id, "pj_transaction": pj_tx, "pf_transaction": pf_tx}
 
 
 @app.post("/api/transactions/generate-recurring")
@@ -771,43 +1157,47 @@ def generate_recurring(req: GenerateRecurringRequest, user: dict[str, Any] = Dep
     existing_in_month = {
         t["description"].strip().lower()
         for t in all_txs
-        if str(t.get("due_date") or t["occurred_on"])[:7] == req.target_month
+        if str(t.get("competence_month") or t.get("due_date") or t["occurred_on"])[:7] == req.target_month
     }
     templates: dict[str, dict[str, Any]] = {}
     for t in all_txs:
-        if (t.get("is_fixed") or t.get("is_recurring")) and int(t.get("installment_total") or 1) <= 1:
+        if (t.get("is_fixed") or t.get("is_recurring")) and int(t.get("installment_total") or 1) <= 1 and not t.get("transfer_group_id"):
             k = t["description"].strip().lower()
             if k not in templates:
                 templates[k] = t
 
     created = []
-    for k, tmpl in templates.items():
-        if k in existing_in_month:
-            continue
-        rday = min(days_in_mo, max(1, int(tmpl.get("recurrence_day") or 10)))
-        ddt = date(yr, mo, rday).isoformat()
-        new_tx, _ = _create_tx_for_user(
-            db,
-            user["id"],
-            {
-                "description": tmpl["description"],
-                "amount": tmpl["amount"],
-                "tx_type": tmpl["tx_type"],
-                "category": tmpl["category"],
-                "subcategory": tmpl.get("subcategory", ""),
-                "cost_center": req.scope,
-                "payment_method": tmpl.get("payment_method", "boleto"),
-                "is_fixed": tmpl.get("is_fixed", True),
-                "is_recurring": True,
-                "recurrence_day": rday,
-                "is_deductible_me": tmpl.get("is_deductible_me", False),
-                "status": "pending",
-                "due_date": ddt,
-                "occurred_on": ddt,
-                "source": "manual",
-            },
-        )
-        created.append(new_tx)
+    with db.transaction() as tx_db:
+        for k, tmpl in templates.items():
+            if k in existing_in_month:
+                continue
+            rday = min(days_in_mo, max(1, int(tmpl.get("recurrence_day") or 10)))
+            ddt = date(yr, mo, rday).isoformat()
+            new_tx, _ = _create_tx_for_user(
+                tx_db,
+                user["id"],
+                {
+                    "description": tmpl["description"],
+                    "amount": tmpl["amount"],
+                    "tx_type": tmpl["tx_type"],
+                    "category": tmpl["category"],
+                    "subcategory": tmpl.get("subcategory", ""),
+                    "cost_center": req.scope,
+                    "account_id": tmpl.get("account_id"),
+                    "payment_method": tmpl.get("payment_method", "boleto"),
+                    "is_fixed": tmpl.get("is_fixed", True),
+                    "is_recurring": True,
+                    "recurrence_day": rday,
+                    "is_deductible_me": bool(tmpl.get("is_deductible_me", False)) and req.scope == "PJ_ME" and tmpl["tx_type"] == "expense",
+                    "budget_bucket": tmpl.get("budget_bucket", ""),
+                    "status": "pending",
+                    "due_date": ddt,
+                    "occurred_on": ddt,
+                    "competence_month": req.target_month,
+                    "source": "manual",
+                },
+            )
+            created.append(new_tx)
     return {"created_count": len(created), "items": created}
 
 
@@ -823,37 +1213,93 @@ def update_transaction(tx_id: str, req: TransactionUpdate, user: dict[str, Any] 
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lançamento não encontrado")
     updates = req.model_dump(exclude_unset=True)
+    apply_to_series = bool(updates.pop("apply_to_series", False))
     if not updates:
-        return {"transaction": existing}
+        return {"transaction": existing, "series_updated": 0}
 
     now = _now_iso()
     old_status = existing.get("status") or "paid"
-    new_status = updates.get("status", old_status)
-    amt = float(updates.get("amount", existing["amount"]))
-    ttype = updates.get("tx_type", existing["tx_type"])
-    cc = updates.get("cost_center", existing["cost_center"])
+    old_amt = round(float(existing["amount"]), 2)
+    old_ttype = existing["tx_type"]
+    old_cc = existing["cost_center"]
+    old_acc = existing.get("account_id")
 
-    # Reconcilia saldo ao efetivar (pending -> paid) ou estornar (paid -> pending)
-    if old_status == "pending" and new_status == "paid":
-        delta = amt if ttype == "income" else (-amt if ttype == "expense" else 0.0)
-        _adjust_account_balance(db, user["id"], cc, existing.get("account_id"), delta, now)
-    elif old_status == "paid" and new_status == "pending":
-        delta = -amt if ttype == "income" else (amt if ttype == "expense" else 0.0)
-        _adjust_account_balance(db, user["id"], cc, existing.get("account_id"), delta, now)
+    new_status = updates.get("status", old_status)
+    amt = round(float(updates.get("amount", old_amt)), 2)
+    ttype = updates.get("tx_type", old_ttype)
+    cc = updates.get("cost_center", old_cc)
+    new_acc = updates.get("account_id", old_acc)
+
+    if "is_deductible_me" in updates or "cost_center" in updates or "tx_type" in updates:
+        updates["is_deductible_me"] = bool(updates.get("is_deductible_me", existing.get("is_deductible_me"))) and cc == "PJ_ME" and ttype == "expense"
 
     if "credit_card_id" in updates and updates["credit_card_id"] and not _is_valid_uuid(updates["credit_card_id"]):
         updates["credit_card_id"] = None
 
-    updates["updated_at"] = now
-    sets = ", ".join(f"{k} = %s" for k in updates.keys())
-    params = tuple(updates.values()) + (tx_id, user["id"])
-    db.execute(f"UPDATE transactions SET {sets} WHERE id = %s AND user_id = %s", params)
+    if "status" in updates:
+        if old_status == "pending" and new_status == "paid":
+            updates.setdefault("paid_on", date.today().isoformat())
+        elif new_status == "pending":
+            updates["paid_on"] = None
+
+    series_updated = 0
+    with db.transaction() as tx_db:
+        old_impact = (old_amt if old_ttype == "income" else (-old_amt if old_ttype == "expense" else 0.0)) if old_status == "paid" else 0.0
+        new_impact = (amt if ttype == "income" else (-amt if ttype == "expense" else 0.0)) if new_status == "paid" else 0.0
+
+        if old_acc == new_acc and old_cc == cc:
+            net_delta = round(new_impact - old_impact, 2)
+            if net_delta != 0:
+                applied_acc = _adjust_account_balance(tx_db, user["id"], cc, new_acc, net_delta, now)
+                if applied_acc and "account_id" not in updates:
+                    updates["account_id"] = applied_acc
+        else:
+            if old_impact != 0:
+                _adjust_account_balance(tx_db, user["id"], old_cc, old_acc, -old_impact, now)
+            if new_impact != 0:
+                applied_acc = _adjust_account_balance(tx_db, user["id"], cc, new_acc, new_impact, now)
+                if applied_acc:
+                    updates["account_id"] = applied_acc
+
+        updates["updated_at"] = now
+        sets = ", ".join(f"{k} = %s" for k in updates.keys())
+        params = tuple(updates.values()) + (tx_id, user["id"])
+        tx_db.execute(f"UPDATE transactions SET {sets} WHERE id = %s AND user_id = %s", params)
+
+        if apply_to_series:
+            series_fields = {
+                k: v for k, v in updates.items()
+                if k in ("amount", "category", "subcategory", "is_deductible_me", "is_fixed", "payment_method", "budget_bucket")
+            }
+            if series_fields:
+                series_fields["updated_at"] = now
+                ref_dt = str(existing.get("due_date") or existing["occurred_on"])[:10]
+                s_sets = ", ".join(f"{k} = %s" for k in series_fields.keys())
+                s_vals = tuple(series_fields.values())
+                if existing.get("installment_group_id"):
+                    siblings = tx_db.fetchall(
+                        "SELECT id FROM transactions WHERE user_id = %s AND installment_group_id = %s AND id != %s AND status = %s AND deleted_at IS NULL AND COALESCE(due_date, occurred_on) >= %s",
+                        (user["id"], existing["installment_group_id"], tx_id, "pending", ref_dt),
+                    )
+                else:
+                    siblings = tx_db.fetchall(
+                        "SELECT id FROM transactions WHERE user_id = %s AND cost_center = %s AND LOWER(description) = LOWER(%s) AND id != %s AND status = %s AND deleted_at IS NULL AND COALESCE(due_date, occurred_on) > %s",
+                        (user["id"], existing["cost_center"], existing["description"], tx_id, "pending", ref_dt),
+                    )
+                for sib in siblings:
+                    tx_db.execute(f"UPDATE transactions SET {s_sets} WHERE id = %s AND user_id = %s", s_vals + (sib["id"], user["id"]))
+                    series_updated += 1
+
     updated = db.fetchone("SELECT * FROM transactions WHERE id = %s", (tx_id,))
-    return {"transaction": updated}
+    return {"transaction": updated, "series_updated": series_updated}
 
 
 @app.delete("/api/transactions/{tx_id}")
-def delete_transaction(tx_id: str, user: dict[str, Any] = Depends(get_current_user)):
+def delete_transaction(
+    tx_id: str,
+    cascade_transfer: bool = Query(default=True),
+    user: dict[str, Any] = Depends(get_current_user),
+):
     if not _is_valid_uuid(tx_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lançamento não encontrado")
     db = get_db()
@@ -863,18 +1309,101 @@ def delete_transaction(tx_id: str, user: dict[str, Any] = Depends(get_current_us
     )
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lançamento não encontrado")
-    now = _now_iso()
-    if (existing.get("status") or "paid") == "paid":
-        amt = float(existing["amount"])
-        ttype = existing["tx_type"]
-        delta = -amt if ttype == "income" else (amt if ttype == "expense" else 0.0)
-        _adjust_account_balance(db, user["id"], existing["cost_center"], existing.get("account_id"), delta, now)
 
-    db.execute(
-        "UPDATE transactions SET deleted_at = %s, updated_at = %s WHERE id = %s AND user_id = %s",
-        (now, now, tx_id, user["id"]),
-    )
-    return {"deleted": True, "id": tx_id}
+    now = _now_iso()
+    targets = [existing]
+    if cascade_transfer and existing.get("transfer_group_id"):
+        targets = db.fetchall(
+            "SELECT * FROM transactions WHERE user_id = %s AND transfer_group_id = %s AND deleted_at IS NULL",
+            (user["id"], existing["transfer_group_id"]),
+        ) or [existing]
+
+    deleted_ids = []
+    with db.transaction() as tx_db:
+        for t in targets:
+            if (t.get("status") or "paid") == "paid":
+                amt = float(t["amount"])
+                ttype = t["tx_type"]
+                delta = -amt if ttype == "income" else (amt if ttype == "expense" else 0.0)
+                _adjust_account_balance(tx_db, user["id"], t["cost_center"], t.get("account_id"), delta, now)
+            tx_db.execute(
+                "UPDATE transactions SET deleted_at = %s, updated_at = %s WHERE id = %s AND user_id = %s",
+                (now, now, t["id"], user["id"]),
+            )
+            deleted_ids.append(t["id"])
+
+    return {"deleted": True, "id": tx_id, "deleted_ids": deleted_ids}
+
+
+@app.post("/api/imports/parse")
+async def parse_statement_upload(
+    file: UploadFile = File(...),
+    scope: Literal["PF", "PJ_ME"] = Form("PF"),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Arquivo vazio.")
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Arquivo excede o limite de 15 MB.")
+    db = get_db()
+    existing_txs = db.fetchall("SELECT * FROM transactions WHERE user_id = %s AND deleted_at IS NULL", (user["id"],))
+    return parse_bank_statement(file.filename or "extrato.csv", raw_bytes, scope, existing_txs)
+
+
+@app.post("/api/imports/commit", status_code=status.HTTP_201_CREATED)
+def commit_statement_import(req: StatementImportCommitRequest, user: dict[str, Any] = Depends(get_current_user)):
+    db = get_db()
+    created_items = []
+    skipped_duplicates = 0
+    rows = req.rows
+    with db.transaction() as tx_db:
+        for row in rows:
+            if getattr(row, "selected", True) is False:
+                continue
+            ext_ref = getattr(row, "external_ref", None) or None
+            if ext_ref:
+                dup = tx_db.fetchone(
+                    "SELECT id FROM transactions WHERE user_id = %s AND external_ref = %s AND deleted_at IS NULL",
+                    (user["id"], ext_ref),
+                )
+                if dup:
+                    skipped_duplicates += 1
+                    continue
+            row_scope = row.cost_center if row.cost_center in ("PF", "PJ_ME") else req.scope
+            tx, already = _create_tx_for_user(
+                tx_db,
+                user["id"],
+                {
+                    "client_mutation_id": f"imp-{ext_ref or uuid.uuid4()}",
+                    "description": row.description,
+                    "amount": row.amount,
+                    "tx_type": row.tx_type,
+                    "category": row.category,
+                    "cost_center": row_scope,
+                    "account_id": req.account_id,
+                    "payment_method": row.payment_method,
+                    "is_fixed": row.is_fixed,
+                    "is_deductible_me": bool(row.is_deductible_me) and row_scope == "PJ_ME" and row.tx_type == "expense",
+                    "status": "paid",
+                    "due_date": row.occurred_on,
+                    "occurred_on": row.occurred_on,
+                    "paid_on": row.occurred_on,
+                    "external_ref": ext_ref,
+                    "ai_rationale": row.ai_rationale or "Importado via extrato OFX/CSV.",
+                    "source": "ofx_import",
+                },
+            )
+            if already:
+                skipped_duplicates += 1
+            else:
+                created_items.append(tx)
+
+    return {
+        "imported_count": len(created_items),
+        "skipped_duplicates": skipped_duplicates,
+        "items": created_items,
+    }
 
 
 @app.post("/api/sync/batch")
@@ -901,115 +1430,126 @@ def sync_batch(req: SyncBatchRequest, user: dict[str, Any] = Depends(get_current
         p = item.payload
 
         try:
-            if item.entity_type == "transaction" and item.method == "POST":
-                payload_with_id = {**p, "client_mutation_id": mut_id}
-                tx, already = _create_tx_for_user(db, uid, payload_with_id)
-                entity_id = tx["id"]
-                if already:
-                    op_status = "already_synced"
-            elif item.entity_type == "transaction" and item.method == "DELETE":
-                target_id = str(p.get("id") or item.path.rstrip("/").split("/")[-1])
-                if _is_valid_uuid(target_id):
+            with db.transaction() as tx_db:
+                if item.entity_type == "transaction" and item.method == "POST":
+                    payload_with_id = {**p, "client_mutation_id": mut_id}
+                    tx, already = _create_tx_for_user(tx_db, uid, payload_with_id)
+                    entity_id = tx["id"]
+                    if already:
+                        op_status = "already_synced"
+                elif item.entity_type == "transaction" and item.method == "DELETE":
+                    target_id = str(p.get("id") or item.path.rstrip("/").split("/")[-1])
                     now = _now_iso()
-                    db.execute(
-                        "UPDATE transactions SET deleted_at = %s, updated_at = %s WHERE id = %s AND user_id = %s",
-                        (now, now, target_id, uid),
-                    )
-                else:
-                    tx_by_mut = db.fetchone(
-                        "SELECT id FROM transactions WHERE client_mutation_id = %s AND user_id = %s",
-                        (target_id, uid),
-                    )
-                    if tx_by_mut:
-                        now = _now_iso()
-                        db.execute(
-                            "UPDATE transactions SET deleted_at = %s, updated_at = %s WHERE id = %s AND user_id = %s",
-                            (now, now, tx_by_mut["id"], uid),
+                    target_row = None
+                    if _is_valid_uuid(target_id):
+                        target_row = tx_db.fetchone(
+                            "SELECT * FROM transactions WHERE id = %s AND user_id = %s AND deleted_at IS NULL",
+                            (target_id, uid),
                         )
-                entity_id = target_id
-            elif item.entity_type == "goal" and item.method == "POST":
-                gid = str(uuid.uuid4())
-                now = _now_iso()
-                db.execute(
-                    """
-                    INSERT INTO goals (
-                        id, user_id, scope, is_emergency_fund, name, category, target_amount, current_amount,
-                        monthly_contribution, annual_yield_rate, target_date, priority, image_url, accent_color,
-                        notes, created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        gid,
-                        uid,
-                        "PJ_ME" if p.get("scope") == "PJ_ME" else "PF",
-                        bool(p.get("is_emergency_fund", False)),
-                        p.get("name", "Nova Meta"),
-                        p.get("category", "reserva"),
-                        float(p.get("target_amount", 10000)),
-                        float(p.get("current_amount", 0)),
-                        float(p.get("monthly_contribution", 500)),
-                        float(p.get("annual_yield_rate", 10.5)),
-                        p.get("target_date"),
-                        int(p.get("priority", 1)),
-                        str(p.get("image_url", ""))[:460000],
-                        str(p.get("accent_color", "#E8FF1F"))[:24],
-                        str(p.get("notes", ""))[:400],
-                        now,
-                        now,
-                    ),
-                )
-                entity_id = gid
-            elif item.entity_type == "goal" and item.method == "PATCH":
-                gid = str(p.get("id") or item.path.rstrip("/").split("/")[-1])
-                now = _now_iso()
-                fields = {
-                    k: v
-                    for k, v in p.items()
-                    if k in ("scope", "is_emergency_fund", "name", "category", "target_amount", "current_amount", "monthly_contribution", "annual_yield_rate", "target_date", "priority", "image_url", "accent_color", "notes")
-                }
-                if fields and _is_valid_uuid(gid):
-                    fields["updated_at"] = now
-                    sets = ", ".join(f"{k} = %s" for k in fields)
-                    db.execute(f"UPDATE goals SET {sets} WHERE id = %s AND user_id = %s", tuple(fields.values()) + (gid, uid))
-                entity_id = gid
-            elif item.entity_type == "me_record" and item.method in ("PUT", "POST"):
-                comp = p.get("competence_month") or item.path.rstrip("/").split("/")[-1]
-                _upsert_me_record(db, uid, comp, p)
-                entity_id = comp
-            elif item.entity_type == "vault_document" and item.method == "POST":
-                did = str(uuid.uuid4())
-                now = _now_iso()
-                fk = p.get("folder_key", "fiscal_me")
-                sc = p.get("scope") or ("PF" if fk in ("irpf_prolabore", "pessoal_docs", "recibos_pf", "garantias_pf") else "PJ_ME")
-                db.execute(
-                    """
-                    INSERT INTO vault_documents (id, user_id, scope, folder_key, name, meta, amount, competence, transaction_id, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        did,
-                        uid,
-                        sc,
-                        fk,
-                        p.get("name", "Documento"),
-                        p.get("meta", ""),
-                        p.get("amount"),
-                        p.get("competence", ""),
-                        p.get("transaction_id"),
-                        now,
-                    ),
-                )
-                entity_id = did
-            else:
-                op_status = "ignored_unknown_route"
+                    else:
+                        target_row = tx_db.fetchone(
+                            "SELECT * FROM transactions WHERE client_mutation_id = %s AND user_id = %s AND deleted_at IS NULL",
+                            (target_id, uid),
+                        )
+                    if target_row:
+                        if (target_row.get("status") or "paid") == "paid":
+                            amt = float(target_row["amount"])
+                            ttype = target_row["tx_type"]
+                            delta = -amt if ttype == "income" else (amt if ttype == "expense" else 0.0)
+                            _adjust_account_balance(tx_db, uid, target_row["cost_center"], target_row.get("account_id"), delta, now)
+                        tx_db.execute(
+                            "UPDATE transactions SET deleted_at = %s, updated_at = %s WHERE id = %s AND user_id = %s",
+                            (now, now, target_row["id"], uid),
+                        )
+                    entity_id = target_id
+                elif item.entity_type == "goal" and item.method == "POST":
+                    gid = str(uuid.uuid4())
+                    now = _now_iso()
+                    tx_db.execute(
+                        """
+                        INSERT INTO goals (
+                            id, user_id, scope, is_emergency_fund, name, category, target_amount, current_amount,
+                            monthly_contribution, annual_yield_rate, target_date, priority, image_url, accent_color,
+                            notes, funding_mode, linked_account_id, created_at, updated_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            gid,
+                            uid,
+                            "PJ_ME" if p.get("scope") == "PJ_ME" else "PF",
+                            bool(p.get("is_emergency_fund", False)),
+                            p.get("name", "Nova Meta"),
+                            p.get("category", "reserva"),
+                            float(p.get("target_amount", 10000)),
+                            float(p.get("current_amount", 0)),
+                            float(p.get("monthly_contribution", 500)),
+                            float(p.get("annual_yield_rate", 10.5)),
+                            p.get("target_date"),
+                            int(p.get("priority", 1)),
+                            str(p.get("image_url", ""))[:460000],
+                            str(p.get("accent_color", "#E8FF1F"))[:24],
+                            str(p.get("notes", ""))[:400],
+                            p.get("funding_mode", "reserved"),
+                            p.get("linked_account_id") if _is_valid_uuid(str(p.get("linked_account_id") or "")) else None,
+                            now,
+                            now,
+                        ),
+                    )
+                    entity_id = gid
+                elif item.entity_type == "goal" and item.method == "PATCH":
+                    gid = str(p.get("id") or item.path.rstrip("/").split("/")[-1])
+                    now = _now_iso()
+                    fields = {
+                        k: v
+                        for k, v in p.items()
+                        if k in ("scope", "is_emergency_fund", "name", "category", "target_amount", "current_amount", "monthly_contribution", "annual_yield_rate", "target_date", "priority", "image_url", "accent_color", "notes", "funding_mode", "linked_account_id")
+                    }
+                    if fields and _is_valid_uuid(gid):
+                        fields["updated_at"] = now
+                        sets = ", ".join(f"{k} = %s" for k in fields)
+                        tx_db.execute(f"UPDATE goals SET {sets} WHERE id = %s AND user_id = %s", tuple(fields.values()) + (gid, uid))
+                    entity_id = gid
+                elif item.entity_type == "me_record" and item.method in ("PUT", "POST"):
+                    comp = p.get("competence_month") or item.path.rstrip("/").split("/")[-1]
+                    _upsert_me_record(tx_db, uid, comp, p)
+                    entity_id = comp
+                elif item.entity_type == "vault_document" and item.method == "POST":
+                    did = str(uuid.uuid4())
+                    now = _now_iso()
+                    fk = p.get("folder_key", "fiscal_me")
+                    sc = p.get("scope") or ("PF" if fk in PF_DEFAULT_FOLDER_KEYS else "PJ_ME")
+                    tx_db.execute(
+                        """
+                        INSERT INTO vault_documents (id, user_id, scope, folder_key, folder_id, name, meta, amount, competence, transaction_id, doc_type, notes, created_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            did,
+                            uid,
+                            sc,
+                            fk,
+                            p.get("folder_id") if _is_valid_uuid(str(p.get("folder_id") or "")) else None,
+                            p.get("name", "Documento"),
+                            p.get("meta", ""),
+                            p.get("amount"),
+                            p.get("competence", ""),
+                            p.get("transaction_id"),
+                            p.get("doc_type", "comprovante"),
+                            p.get("notes", ""),
+                            now,
+                        ),
+                    )
+                    entity_id = did
+                else:
+                    op_status = "ignored_unknown_route"
 
-            db.execute(
-                """
-                INSERT INTO sync_log (id, user_id, client_mutation_id, entity_type, operation, entity_id, status, processed_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                """,
-                (str(uuid.uuid4()), uid, mut_id, item.entity_type, item.method, entity_id, op_status, _now_iso()),
-            )
+                tx_db.execute(
+                    """
+                    INSERT INTO sync_log (id, user_id, client_mutation_id, entity_type, operation, entity_id, status, processed_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (str(uuid.uuid4()), uid, mut_id, item.entity_type, item.method, entity_id, op_status, _now_iso()),
+                )
             results.append({"client_mutation_id": mut_id, "status": op_status, "entity_id": entity_id})
         except Exception as exc:
             results.append({"client_mutation_id": mut_id, "status": "error", "detail": str(exc)})
@@ -1160,13 +1700,17 @@ def create_goal(req: GoalCreate, user: dict[str, Any] = Depends(get_current_user
     db = get_db()
     gid = str(uuid.uuid4())
     now = _now_iso()
+    linked_acc = getattr(req, "linked_account_id", None)
+    if linked_acc and not _is_valid_uuid(linked_acc):
+        linked_acc = None
+    funding_mode = getattr(req, "funding_mode", "reserved") or "reserved"
     db.execute(
         """
         INSERT INTO goals (
             id, user_id, scope, is_emergency_fund, name, category, target_amount, current_amount,
             monthly_contribution, annual_yield_rate, target_date, priority, image_url, accent_color,
-            notes, created_at, updated_at
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            notes, funding_mode, linked_account_id, created_at, updated_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
         (
             gid,
@@ -1184,6 +1728,8 @@ def create_goal(req: GoalCreate, user: dict[str, Any] = Depends(get_current_user
             req.image_url,
             req.accent_color,
             req.notes,
+            funding_mode,
+            linked_acc,
             now,
             now,
         ),
@@ -1201,6 +1747,8 @@ def update_goal(goal_id: str, req: GoalUpdate, user: dict[str, Any] = Depends(ge
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meta não encontrada")
     updates = req.model_dump(exclude_unset=True)
+    if "linked_account_id" in updates and updates["linked_account_id"] and not _is_valid_uuid(updates["linked_account_id"]):
+        updates["linked_account_id"] = None
     if not updates:
         return {"goal": existing}
     updates["updated_at"] = _now_iso()
@@ -1208,6 +1756,46 @@ def update_goal(goal_id: str, req: GoalUpdate, user: dict[str, Any] = Depends(ge
     db.execute(f"UPDATE goals SET {sets} WHERE id = %s AND user_id = %s", tuple(updates.values()) + (goal_id, user["id"]))
     updated = db.fetchone("SELECT * FROM goals WHERE id = %s", (goal_id,))
     return {"goal": updated}
+
+
+@app.post("/api/goals/{goal_id}/contribute")
+def contribute_goal(goal_id: str, req: GoalContributeRequest, user: dict[str, Any] = Depends(get_current_user)):
+    if not _is_valid_uuid(goal_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meta não encontrada")
+    db = get_db()
+    existing = db.fetchone("SELECT * FROM goals WHERE id = %s AND user_id = %s", (goal_id, user["id"]))
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Meta não encontrada")
+
+    amt = round(float(req.amount), 2)
+    entry_type = getattr(req, "entry_type", "transfer") or "transfer"
+    now = _now_iso()
+    occ = str(getattr(req, "occurred_on", None) or date.today().isoformat())[:10]
+    notes = str(getattr(req, "notes", "") or "")[:300]
+    new_curr = round(max(0.0, float(existing["current_amount"]) + amt), 2)
+    cid = str(uuid.uuid4())
+    used_acc_id = None
+
+    with db.transaction() as tx_db:
+        if entry_type == "transfer":
+            pref_acc = getattr(req, "account_id", None) or existing.get("linked_account_id")
+            used_acc_id = _adjust_account_balance(tx_db, user["id"], existing.get("scope") or "PF", pref_acc, -amt, now)
+        tx_db.execute(
+            "UPDATE goals SET current_amount = %s, updated_at = %s WHERE id = %s AND user_id = %s",
+            (new_curr, now, goal_id, user["id"]),
+        )
+        tx_db.execute(
+            """
+            INSERT INTO goal_contributions (id, user_id, goal_id, account_id, amount, entry_type, occurred_on, notes, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (cid, user["id"], goal_id, used_acc_id, amt, entry_type, occ, notes, now),
+        )
+
+    return {
+        "goal": db.fetchone("SELECT * FROM goals WHERE id = %s", (goal_id,)),
+        "contribution": db.fetchone("SELECT * FROM goal_contributions WHERE id = %s", (cid,)),
+    }
 
 
 @app.delete("/api/goals/{goal_id}")
@@ -1222,19 +1810,156 @@ def delete_goal(goal_id: str, user: dict[str, Any] = Depends(get_current_user)):
     return {"deleted": True, "id": goal_id}
 
 
-@app.get("/api/vault/documents")
-def list_vault_documents(
+@app.get("/api/vault/folders")
+def list_vault_folders(
     scope: Optional[Literal["PF", "PJ_ME"]] = Query(default=None),
     user: dict[str, Any] = Depends(get_current_user),
 ):
     db = get_db()
+    folders = db.fetchall("SELECT * FROM vault_folders WHERE user_id = %s ORDER BY sort_order ASC, created_at ASC", (user["id"],))
+    docs = db.fetchall("SELECT id, scope, folder_id, folder_key FROM vault_documents WHERE user_id = %s", (user["id"],))
+    folder_scope_map = {str(f["id"]): f["scope"] for f in folders}
+
+    counts_by_id: dict[str, int] = {}
+    counts_by_slug: dict[tuple[str, str], int] = {}
+    for d in docs:
+        sc = _infer_doc_scope(d, folder_scope_map)
+        if d.get("folder_id"):
+            counts_by_id[str(d["folder_id"])] = counts_by_id.get(str(d["folder_id"]), 0) + 1
+        fk = str(d.get("folder_key") or "")
+        if fk:
+            counts_by_slug[(sc, fk)] = counts_by_slug.get((sc, fk), 0) + 1
+
+    items = []
+    for f in folders:
+        if scope and f["scope"] != scope:
+            continue
+        row = dict(f)
+        row["doc_count"] = counts_by_id.get(str(f["id"]), counts_by_slug.get((f["scope"], f["slug"]), 0))
+        items.append(row)
+    return {"items": items}
+
+
+@app.post("/api/vault/folders", status_code=status.HTTP_201_CREATED)
+def create_vault_folder(req: VaultFolderCreate, user: dict[str, Any] = Depends(get_current_user)):
+    db = get_db()
+    fid = str(uuid.uuid4())
+    now = _now_iso()
+    base_slug = _slugify(req.slug or req.name)
+    slug = base_slug
+    existing = db.fetchone(
+        "SELECT id FROM vault_folders WHERE user_id = %s AND scope = %s AND slug = %s",
+        (user["id"], req.scope, slug),
+    )
+    if existing:
+        slug = f"{base_slug}_{fid[:6]}"
+
+    existing_in_scope = db.fetchall("SELECT sort_order FROM vault_folders WHERE user_id = %s AND scope = %s", (user["id"], req.scope))
+    next_sort = req.sort_order if req.sort_order is not None else (max([int(f.get("sort_order") or 0) for f in existing_in_scope], default=-1) + 1)
+
+    db.execute(
+        """
+        INSERT INTO vault_folders (
+            id, user_id, scope, slug, name, description, badge_tag, art_preset,
+            custom_colors, art_style, seed, label_placement, sort_order, created_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            fid,
+            user["id"],
+            req.scope,
+            slug,
+            req.name.strip(),
+            req.description.strip(),
+            req.badge_tag.strip(),
+            req.art_preset,
+            req.custom_colors.strip(),
+            req.art_style,
+            req.seed,
+            req.label_placement,
+            next_sort,
+            now,
+        ),
+    )
+    created = dict(db.fetchone("SELECT * FROM vault_folders WHERE id = %s", (fid,)) or {})
+    created["doc_count"] = 0
+    return {"folder": created}
+
+
+@app.patch("/api/vault/folders/{folder_id}")
+def update_vault_folder(folder_id: str, req: VaultFolderUpdate, user: dict[str, Any] = Depends(get_current_user)):
+    if not _is_valid_uuid(folder_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pasta não encontrada")
+    db = get_db()
+    existing = db.fetchone("SELECT * FROM vault_folders WHERE id = %s AND user_id = %s", (folder_id, user["id"]))
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pasta não encontrada")
+    updates = req.model_dump(exclude_unset=True)
+    if updates:
+        sets = ", ".join(f"{k} = %s" for k in updates.keys())
+        db.execute(f"UPDATE vault_folders SET {sets} WHERE id = %s AND user_id = %s", tuple(updates.values()) + (folder_id, user["id"]))
+    return {"folder": db.fetchone("SELECT * FROM vault_folders WHERE id = %s", (folder_id,))}
+
+
+@app.delete("/api/vault/folders/{folder_id}")
+def delete_vault_folder(folder_id: str, user: dict[str, Any] = Depends(get_current_user)):
+    if not _is_valid_uuid(folder_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pasta não encontrada")
+    db = get_db()
+    existing = db.fetchone("SELECT * FROM vault_folders WHERE id = %s AND user_id = %s", (folder_id, user["id"]))
+    if not existing:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pasta não encontrada")
+
+    fallback = db.fetchone(
+        "SELECT id, slug FROM vault_folders WHERE user_id = %s AND scope = %s AND id != %s ORDER BY sort_order ASC LIMIT 1",
+        (user["id"], existing["scope"], folder_id),
+    )
+    with db.transaction() as tx_db:
+        if fallback:
+            tx_db.execute(
+                "UPDATE vault_documents SET folder_id = %s, folder_key = %s WHERE user_id = %s AND (folder_id = %s OR (scope = %s AND folder_key = %s))",
+                (fallback["id"], fallback["slug"], user["id"], folder_id, existing["scope"], existing["slug"]),
+            )
+        else:
+            tx_db.execute(
+                "UPDATE vault_documents SET folder_id = NULL WHERE user_id = %s AND folder_id = %s",
+                (user["id"], folder_id),
+            )
+        tx_db.execute("DELETE FROM vault_folders WHERE id = %s AND user_id = %s", (folder_id, user["id"]))
+    return {"deleted": True, "id": folder_id}
+
+
+@app.get("/api/vault/documents")
+def list_vault_documents(
+    scope: Optional[Literal["PF", "PJ_ME"]] = Query(default=None),
+    folder_id: Optional[str] = Query(default=None),
+    folder_key: Optional[str] = Query(default=None),
+    q: Optional[str] = Query(default=None),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    db = get_db()
+    folders = db.fetchall("SELECT id, scope, slug FROM vault_folders WHERE user_id = %s", (user["id"],))
+    folder_scope_map = {str(f["id"]): f["scope"] for f in folders}
     docs = db.fetchall("SELECT * FROM vault_documents WHERE user_id = %s ORDER BY created_at DESC", (user["id"],))
-    if scope:
-        docs = [
-            d for d in docs
-            if (d.get("scope") or ("PF" if d["folder_key"] in ("irpf_prolabore", "pessoal_docs", "recibos_pf", "garantias_pf") else "PJ_ME")) == scope
-        ]
-    return {"items": docs}
+
+    filtered = []
+    ql = (q or "").strip().lower()
+    for d in docs:
+        doc_scope = _infer_doc_scope(d, folder_scope_map)
+        if scope and doc_scope != scope:
+            continue
+        if folder_id and str(d.get("folder_id") or "") != folder_id:
+            continue
+        if folder_key and str(d.get("folder_key") or "") != folder_key:
+            continue
+        if ql:
+            hay = " ".join(str(d.get(k) or "") for k in ("name", "meta", "notes", "file_name", "competence", "doc_type")).lower()
+            if ql not in hay:
+                continue
+        clean = {k: v for k, v in d.items() if k != "storage_path"}
+        clean["has_file"] = bool(d.get("storage_path"))
+        filtered.append(clean)
+    return {"items": filtered}
 
 
 @app.post("/api/vault/documents", status_code=status.HTTP_201_CREATED)
@@ -1243,15 +1968,204 @@ def create_vault_document(req: VaultDocumentCreate, user: dict[str, Any] = Depen
     did = str(uuid.uuid4())
     now = _now_iso()
     tx_ref = req.transaction_id if (req.transaction_id and _is_valid_uuid(req.transaction_id)) else None
+    req_folder_id = getattr(req, "folder_id", None)
+    folder_id = req_folder_id if (req_folder_id and _is_valid_uuid(req_folder_id)) else None
+    folder_key = req.folder_key
+    doc_scope = req.scope
+
+    if folder_id:
+        f_row = db.fetchone("SELECT id, scope, slug FROM vault_folders WHERE id = %s AND user_id = %s", (folder_id, user["id"]))
+        if f_row:
+            doc_scope = f_row["scope"]
+            folder_key = f_row["slug"]
+    else:
+        f_row = db.fetchone(
+            "SELECT id, slug FROM vault_folders WHERE user_id = %s AND scope = %s AND slug = %s",
+            (user["id"], doc_scope, folder_key),
+        )
+        if f_row:
+            folder_id = f_row["id"]
+
     db.execute(
         """
-        INSERT INTO vault_documents (id, user_id, scope, folder_key, name, meta, amount, competence, transaction_id, created_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        INSERT INTO vault_documents (
+            id, user_id, scope, folder_key, folder_id, name, meta, amount, competence,
+            transaction_id, doc_type, due_date, notes, created_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """,
-        (did, user["id"], req.scope, req.folder_key, req.name, req.meta, req.amount, req.competence, tx_ref, now),
+        (
+            did,
+            user["id"],
+            doc_scope,
+            folder_key,
+            folder_id,
+            req.name,
+            req.meta,
+            req.amount,
+            req.competence,
+            tx_ref,
+            getattr(req, "doc_type", "comprovante") or "comprovante",
+            getattr(req, "due_date", None),
+            getattr(req, "notes", "") or "",
+            now,
+        ),
     )
-    doc = db.fetchone("SELECT * FROM vault_documents WHERE id = %s", (did,))
+    doc = dict(db.fetchone("SELECT * FROM vault_documents WHERE id = %s", (did,)) or {})
+    doc.pop("storage_path", None)
+    doc["has_file"] = False
     return {"document": doc}
+
+
+@app.post("/api/vault/documents/upload", status_code=status.HTTP_201_CREATED)
+async def upload_vault_document(
+    file: UploadFile = File(...),
+    scope: Literal["PF", "PJ_ME"] = Form("PF"),
+    folder_id: Optional[str] = Form(None),
+    folder_key: Optional[str] = Form(None),
+    name: str = Form(""),
+    doc_type: str = Form("comprovante"),
+    competence: str = Form(""),
+    amount: Optional[str] = Form(None),
+    due_date: Optional[str] = Form(None),
+    transaction_id: Optional[str] = Form(None),
+    notes: str = Form(""),
+    meta: str = Form(""),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    orig_name = Path(file.filename or "documento.pdf").name
+    ext = Path(orig_name).suffix.lower()
+    if ext not in ALLOWED_VAULT_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Formato não permitido ({ext or 'sem extensão'}). Use PDF, imagem, XML, CSV, OFX ou Office.",
+        )
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="O arquivo enviado está vazio.")
+    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Arquivo excede o limite de 15 MB.",
+        )
+
+    db = get_db()
+    uid = user["id"]
+    resolved_scope = scope
+    resolved_folder_id = None
+    resolved_folder_key = folder_key or ("pessoal_docs" if scope == "PF" else "fiscal_me")
+
+    if folder_id and _is_valid_uuid(folder_id):
+        f_row = db.fetchone("SELECT * FROM vault_folders WHERE id = %s AND user_id = %s", (folder_id, uid))
+        if not f_row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Pasta de destino não encontrada")
+        resolved_folder_id = f_row["id"]
+        resolved_scope = f_row["scope"]
+        resolved_folder_key = f_row["slug"]
+    else:
+        f_row = db.fetchone(
+            "SELECT * FROM vault_folders WHERE user_id = %s AND scope = %s AND slug = %s",
+            (uid, resolved_scope, resolved_folder_key),
+        )
+        if not f_row:
+            f_row = db.fetchone(
+                "SELECT * FROM vault_folders WHERE user_id = %s AND scope = %s ORDER BY sort_order ASC LIMIT 1",
+                (uid, resolved_scope),
+            )
+        if f_row:
+            resolved_folder_id = f_row["id"]
+            resolved_folder_key = f_row["slug"]
+
+    did = str(uuid.uuid4())
+    rel_storage = f"{uid}/{did}{ext}"
+    target_path = _safe_vault_path(rel_storage)
+    if not target_path:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Caminho de armazenamento inválido.")
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.write_bytes(raw_bytes)
+
+    parsed_amount: Optional[float] = None
+    if amount is not None and amount.strip():
+        cleaned_amt = amount.strip().replace("R$", "").replace(" ", "")
+        if "," in cleaned_amt and "." in cleaned_amt:
+            cleaned_amt = cleaned_amt.replace(".", "").replace(",", ".")
+        elif "," in cleaned_amt:
+            cleaned_amt = cleaned_amt.replace(",", ".")
+        try:
+            parsed_amount = round(float(cleaned_amt), 2)
+        except ValueError:
+            parsed_amount = None
+
+    tx_ref = transaction_id if (transaction_id and _is_valid_uuid(transaction_id)) else None
+    clean_due = due_date.strip()[:10] if (due_date and due_date.strip()) else None
+    guessed_mime = file.content_type or mimetypes.guess_type(orig_name)[0] or "application/octet-stream"
+    display_name = name.strip() or Path(orig_name).stem or "Documento"
+    size_label = _human_file_size(len(raw_bytes))
+    doc_meta = meta.strip() or f"{doc_type.upper()} · {size_label}"
+    now = _now_iso()
+
+    try:
+        db.execute(
+            """
+            INSERT INTO vault_documents (
+                id, user_id, scope, folder_key, folder_id, name, meta, amount, competence,
+                transaction_id, doc_type, due_date, notes, file_name, mime_type, file_size, storage_path, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                did,
+                uid,
+                resolved_scope,
+                resolved_folder_key,
+                resolved_folder_id,
+                display_name,
+                doc_meta,
+                parsed_amount,
+                competence.strip(),
+                tx_ref,
+                doc_type.strip() or "comprovante",
+                clean_due,
+                notes.strip(),
+                orig_name,
+                guessed_mime,
+                len(raw_bytes),
+                rel_storage,
+                now,
+            ),
+        )
+    except Exception:
+        target_path.unlink(missing_ok=True)
+        raise
+
+    doc = dict(db.fetchone("SELECT * FROM vault_documents WHERE id = %s", (did,)) or {})
+    doc.pop("storage_path", None)
+    doc["has_file"] = True
+    return {"document": doc}
+
+
+@app.get("/api/vault/documents/{doc_id}/file")
+def download_vault_document_file(
+    doc_id: str,
+    download: bool = Query(default=False),
+    user: dict[str, Any] = Depends(get_current_user),
+):
+    if not _is_valid_uuid(doc_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Documento não encontrado")
+    db = get_db()
+    doc = db.fetchone("SELECT * FROM vault_documents WHERE id = %s AND user_id = %s", (doc_id, user["id"]))
+    if not doc or not doc.get("storage_path"):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Arquivo anexo não encontrado para este documento")
+    file_path = _safe_vault_path(str(doc["storage_path"]))
+    if not file_path or not file_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Arquivo físico ausente no armazenamento")
+
+    safe_fname = re.sub(r'["\\\r\n]', "_", doc.get("file_name") or f"{doc['name']}{file_path.suffix}")
+    disp = "attachment" if download else "inline"
+    return FileResponse(
+        str(file_path),
+        media_type=doc.get("mime_type") or "application/octet-stream",
+        headers={"Content-Disposition": f'{disp}; filename="{safe_fname}"'},
+    )
 
 
 @app.delete("/api/vault/documents/{doc_id}")
@@ -1259,10 +2173,14 @@ def delete_vault_document(doc_id: str, user: dict[str, Any] = Depends(get_curren
     if not _is_valid_uuid(doc_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Documento não encontrado")
     db = get_db()
-    existing = db.fetchone("SELECT id FROM vault_documents WHERE id = %s AND user_id = %s", (doc_id, user["id"]))
+    existing = db.fetchone("SELECT * FROM vault_documents WHERE id = %s AND user_id = %s", (doc_id, user["id"]))
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Documento não encontrado")
     db.execute("DELETE FROM vault_documents WHERE id = %s AND user_id = %s", (doc_id, user["id"]))
+    if existing.get("storage_path"):
+        f_path = _safe_vault_path(str(existing["storage_path"]))
+        if f_path:
+            f_path.unlink(missing_ok=True)
     return {"deleted": True, "id": doc_id}
 
 
@@ -1282,7 +2200,7 @@ def ai_categorize(req: AiCategorizeRequest, user: dict[str, Any] = Depends(get_c
             "payment_method": result["payment_method"],
             "is_fixed": result["is_fixed"],
             "is_recurring": result["is_recurring"],
-            "is_deductible_me": result["is_deductible_me"],
+            "is_deductible_me": bool(result["is_deductible_me"]) and result["cost_center"] == "PJ_ME" and result["tx_type"] == "expense",
             "status": "paid",
             "due_date": result["occurred_on"],
             "source": "ai_form",
@@ -1320,6 +2238,7 @@ def _process_inbound_ai_message(db: Any, user_id: str, req: N8nWebhookRequest) -
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Informe raw_text ou categorized")
 
     src = "whatsapp" if req.channel == "whatsapp" else "n8n"
+    is_ded = bool(parsed["is_deductible_me"]) and parsed["cost_center"] == "PJ_ME" and parsed["tx_type"] == "expense"
     tx_payload = {
         "client_mutation_id": req.client_mutation_id or f"n8n-{uuid.uuid4()}",
         "description": parsed["description"],
@@ -1331,7 +2250,7 @@ def _process_inbound_ai_message(db: Any, user_id: str, req: N8nWebhookRequest) -
         "payment_method": parsed["payment_method"],
         "is_fixed": parsed["is_fixed"],
         "is_recurring": parsed["is_recurring"],
-        "is_deductible_me": parsed["is_deductible_me"],
+        "is_deductible_me": is_ded,
         "status": "paid",
         "due_date": parsed["occurred_on"],
         "source": src,
@@ -1347,12 +2266,26 @@ def _process_inbound_ai_message(db: Any, user_id: str, req: N8nWebhookRequest) -
         meta_str = f"{'WhatsApp IA' if src == 'whatsapp' else 'n8n IA'} · R$ {parsed['amount']:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
         doc_scope = parsed["cost_center"]
         folder_key = "recibos_ia" if doc_scope == "PJ_ME" else "recibos_pf"
+        f_row = db.fetchone("SELECT id FROM vault_folders WHERE user_id = %s AND scope = %s AND slug = %s", (user_id, doc_scope, folder_key))
         db.execute(
             """
-            INSERT INTO vault_documents (id, user_id, scope, folder_key, name, meta, amount, competence, transaction_id, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO vault_documents (id, user_id, scope, folder_key, folder_id, name, meta, amount, competence, transaction_id, doc_type, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
-            (str(uuid.uuid4()), user_id, doc_scope, folder_key, parsed["description"], meta_str, parsed["amount"], comp, tx["id"], _now_iso()),
+            (
+                str(uuid.uuid4()),
+                user_id,
+                doc_scope,
+                folder_key,
+                f_row["id"] if f_row else None,
+                parsed["description"],
+                meta_str,
+                parsed["amount"],
+                comp,
+                tx["id"],
+                "recibo",
+                _now_iso(),
+            ),
         )
 
     amt_br = f"R$ {parsed['amount']:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
@@ -1360,7 +2293,7 @@ def _process_inbound_ai_message(db: Any, user_id: str, req: N8nWebhookRequest) -
         f"Lançamento registrado no Áureo Finance:\n"
         f"• {parsed['description']} ({amt_br})\n"
         f"• Categoria: {parsed['category']} · Centro: {parsed['cost_center']}\n"
-        f"• Dedutível ME: {'Sim' if parsed['is_deductible_me'] else 'Não'}\n"
+        f"• Dedutível ME: {'Sim' if is_ded else 'Não'}\n"
         f"• Análise IA: {parsed['rationale']}"
     )
     return {"ok": True, "already_synced": already, "transaction": tx, "whatsapp_reply": reply}

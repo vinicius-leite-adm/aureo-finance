@@ -30,6 +30,9 @@ services:
       ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-4-20250514}
       N8N_WEBHOOK_SECRET: ${N8N_WEBHOOK_SECRET:-aureo-dev-webhook-secret}
       CORS_ORIGINS: ${CORS_ORIGINS:-https://vinileite.vexacode.com.br}
+      VAULT_STORAGE_DIR: /app/storage/vault
+    volumes:
+      - vault_uploads:/app/storage/vault
     networks:
       aureo_net:
       n8n_n8n_net:
@@ -56,6 +59,7 @@ services:
 
 volumes:
   pg_data:
+  vault_uploads:
 
 networks:
   aureo_net:

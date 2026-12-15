@@ -1,7 +1,6 @@
 from typing import Any, Optional
 
 # Tabelas oficiais Simples Nacional (LC 123/2006)
-# Tuplas: (limite_superior_rbt12, aliquota_nominal, parcela_a_deduzir)
 ANEXO_III_TABLE = [
     (180_000.00, 0.0600, 0.00),
     (360_000.00, 0.1120, 9_360.00),
@@ -20,12 +19,10 @@ ANEXO_V_TABLE = [
     (4_800_000.00, 0.3050, 540_000.00),
 ]
 
-# Teto INSS referência 2025/2026 para contribuinte individual (11% sobre pró-labore)
 INSS_CEILING = 8_157.41
 INSS_RATE = 0.11
 MIN_WAGE = 1_518.00
 
-# Tabela IRRF mensal (faixas com dedução padrão ou desconto simplificado)
 IRRF_TABLE = [
     (2_428.80, 0.000, 0.00),
     (2_826.65, 0.075, 182.16),
@@ -61,7 +58,6 @@ def calc_inss_pro_labore(pro_labore: float) -> float:
 
 
 def calc_irrf_pro_labore(pro_labore: float, inss: float) -> float:
-    # Compara dedução legal (INSS) vs desconto simplificado (R$ 607,20) e aplica a menor base tributável
     ded = max(inss, IRRF_SIMPLIFIED_DISCOUNT)
     base = max(0.0, pro_labore - ded)
     for limit, rate, parcel in IRRF_TABLE:
@@ -102,7 +98,6 @@ def analyze_fator_r(
         fs12 = 0.0
         current_rev = simulated_revenue if simulated_revenue is not None else 15_000.0
         current_pro = simulated_pro_labore if simulated_pro_labore is not None else MIN_WAGE
-        prev_11_rev = rbt12 - current_rev
         prev_11_fs = 0.0
     else:
         working = [dict(r) for r in last_12]
@@ -122,7 +117,6 @@ def analyze_fator_r(
         current_rev = float(working[-1].get("gross_revenue", 0))
         current_pro = float(working[-1].get("pro_labore", 0))
         prev_11 = working[:-1]
-        prev_11_rev = sum(float(r.get("gross_revenue", 0)) for r in prev_11)
         prev_11_fs = sum(
             float(r.get("pro_labore", 0))
             + float(r.get("payroll_employees", 0))
@@ -145,45 +139,54 @@ def analyze_fator_r(
     else:
         status = "anexo_v"
 
-    # Pró-labore necessário neste mês para fechar os 12M com 28.1% (considerando 11% de encargo no numerador?
-    # No Simples Nacional LC 123 art. 18 § 24, encargos incidentes sobre folha integram FS12; pró-labore gera CPP apenas fora do Simples,
-    # mas para segurança contábil mantemos pró-labore + encargos cadastrados ou pró-labore bruto >= 28.1%).
+    # Diferencia claramente ajuste pontual no mês (para recuperar 12M acumulados) vs regime estável mensal
     target_fs12 = safe_rbt12 * 0.281
     gap_fs = max(0.0, target_fs12 - prev_11_fs)
-    # Considerando pró-labore + encargo de 11% sobre pró-labore conforme registros da ME
     min_pro_labore_this_month = round(max(MIN_WAGE, gap_fs / 1.11), 2) if gap_fs > 0 else round(current_pro, 2)
     steady_state_pro_labore = round(max(MIN_WAGE, (current_rev * 0.281) / 1.11), 2)
 
-    scenario_iii = _month_tax_bundle(current_rev, max(steady_state_pro_labore, current_pro if current_annex == "III" else steady_state_pro_labore), safe_rbt12, "III")
+    scenario_actual = _month_tax_bundle(current_rev, current_pro, safe_rbt12, current_annex)
+    scenario_iii_steady = _month_tax_bundle(
+        current_rev,
+        max(steady_state_pro_labore, current_pro if current_annex == "III" else steady_state_pro_labore),
+        safe_rbt12,
+        "III",
+    )
+    scenario_iii_adjust = _month_tax_bundle(current_rev, min_pro_labore_this_month, safe_rbt12, "III")
     scenario_v = _month_tax_bundle(current_rev, MIN_WAGE, safe_rbt12, "V")
 
-    monthly_savings = round(scenario_v["total_tax"] - scenario_iii["total_tax"], 2)
+    monthly_savings_vs_actual = round(scenario_actual["total_tax"] - scenario_iii_steady["total_tax"], 2)
+    monthly_savings = round(scenario_v["total_tax"] - scenario_iii_steady["total_tax"], 2)
     annual_savings = round(monthly_savings * 12, 2)
+
+    disclaimer = (
+        "Simulação gerencial baseada na tabela referencial LC 123/2006 (FS12 ÷ RBT12 ≥ 28%). "
+        "Simular parâmetros não altera lançamentos históricos. Valide alíquotas vigentes, CPP e retenções com sua contabilidade."
+    )
 
     guidance: list[str] = []
     if current_annex == "V":
         guidance.append(
-            f"Sua ME está em {fator_r_pct:.2f}% (Anexo V, alíquota efetiva {eff['effective_rate_pct']:.2f}%). Faltam {max(0.0, 28.0 - fator_r_pct):.2f} p.p. para destravar o Anexo III."
+            f"Cenário atual no mês: Fator R em {fator_r_pct:.2f}% (Anexo V, alíquota efetiva {eff['effective_rate_pct']:.2f}%). Faltam {max(0.0, 28.0 - fator_r_pct):.2f} p.p. nos últimos 12 meses."
         )
         guidance.append(
-            f"Ajuste o pró-labore deste mês para R$ {min_pro_labore_this_month:,.2f} (regime estável: R$ {steady_state_pro_labore:,.2f}/mês) para cair da alíquota do Anexo V para ~{scenario_iii['effective_rate_pct']:.2f}%."
+            f"Ajuste pontual para fechar 12M ≥ 28,1% neste mês: R$ {min_pro_labore_this_month:,.2f} (impacto tributário total no mês: R$ {scenario_iii_adjust['total_tax']:,.2f})."
+        )
+        guidance.append(
+            f"Cenário estável nos próximos meses: R$ {steady_state_pro_labore:,.2f}/mês (28,1% do faturamento do mês) com carga estimada de R$ {scenario_iii_steady['total_tax']:,.2f}/mês."
         )
     elif status == "alerta_margem":
         guidance.append(
-            f"Atenção: Fator R em {fator_r_pct:.2f}% — dentro do Anexo III, mas com margem inferior a 1% sobre a trava de 28%. Evite faturar acima do previsto sem reajustar o pró-labore."
+            f"Margem estreita: Fator R em {fator_r_pct:.2f}% (Anexo III com folga inferior a 1 p.p. acima de 28%). Monitore novas notas fiscais antes de fechar a folha."
         )
     else:
         guidance.append(
-            f"Excelente: Fator R consolidado em {fator_r_pct:.2f}% (Anexo III, alíquota efetiva {eff['effective_rate_pct']:.2f}%)."
+            f"Cenário atual protegido: Fator R acumulado em {fator_r_pct:.2f}% (Anexo III, alíquota efetiva {eff['effective_rate_pct']:.2f}%)."
         )
 
-    if monthly_savings > 0:
+    if monthly_savings_vs_actual > 0:
         guidance.append(
-            f"Economia tributária líquida estimada (DAS + INSS + IRRF): R$ {monthly_savings:,.2f}/mês (R$ {annual_savings:,.2f}/ano) mantendo Fator R >= 28%."
-        )
-    else:
-        guidance.append(
-            "Nesta faixa de faturamento, avalie com seu contador o peso combinado de INSS + IRRF versus a redução de DAS."
+            f"Diferença estimada vs cenário atual: {monthly_savings_vs_actual:,.2f}/mês considerando DAS + INSS + IRRF no cenário estável."
         )
 
     return {
@@ -202,12 +205,16 @@ def analyze_fator_r(
         "status": status,
         "min_pro_labore_this_month": min_pro_labore_this_month,
         "steady_state_pro_labore": steady_state_pro_labore,
+        "disclaimer": disclaimer,
         "comparison": {
-            "anexo_iii": scenario_iii,
+            "current_actual": scenario_actual,
+            "anexo_iii": scenario_iii_steady,
+            "anexo_iii_adjust": scenario_iii_adjust,
             "anexo_v_min_prolabore": scenario_v,
+            "monthly_savings_vs_actual": monthly_savings_vs_actual,
             "monthly_savings": monthly_savings,
             "annual_savings": annual_savings,
-            "worth_switching": monthly_savings > 0,
+            "worth_switching": monthly_savings_vs_actual > 0 or monthly_savings > 0,
         },
         "guidance": guidance,
         "records": ordered,

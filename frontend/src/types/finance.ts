@@ -2,10 +2,13 @@ import type { FinanceBentoData } from "../components/ui/finance-bento";
 
 export type FinanceScope = "PF" | "PJ_ME";
 
+export type EmergencyMode = "months" | "manual";
+
 export type AppTab =
   | "overview"
   | "cashflow"
   | "transactions"
+  | "budgets"
   | "fator-r"
   | "commitment"
   | "goals"
@@ -22,6 +25,10 @@ export interface UserProfile {
   pj_monthly_revenue_target: number;
   emergency_months_pf: number;
   emergency_months_pj: number;
+  emergency_mode_pf?: EmergencyMode;
+  emergency_mode_pj?: EmergencyMode;
+  include_pro_labore_in_runway?: boolean;
+  is_demo_mode?: boolean;
   avatar_url?: string;
 }
 
@@ -32,6 +39,16 @@ export interface Account {
   account_type: "checking" | "savings" | "stocks" | "crypto" | "pj_me";
   balance: number;
   currency: string;
+}
+
+export interface AccountAdjustment {
+  id: string;
+  account_id: string;
+  previous_balance: number;
+  new_balance: number;
+  delta: number;
+  reason: string;
+  created_at: string;
 }
 
 export interface CreditCardItem {
@@ -48,6 +65,7 @@ export interface CreditCardItem {
 export interface Transaction {
   id: string;
   client_mutation_id?: string;
+  account_id?: string | null;
   description: string;
   amount: number;
   tx_type: "expense" | "income" | "transfer";
@@ -66,10 +84,18 @@ export interface Transaction {
   installment_number?: number | null;
   installment_total?: number | null;
   installment_total_override?: number;
-  source: "manual" | "whatsapp" | "n8n" | "ai_form" | "import";
+  source: "manual" | "whatsapp" | "n8n" | "ai_form" | "import" | "ofx_import";
   ai_confidence?: number | null;
   ai_rationale?: string;
   occurred_on: string;
+  competence_month?: string | null;
+  paid_on?: string | null;
+  transfer_group_id?: string | null;
+  card_statement_month?: string | null;
+  needs_review?: boolean;
+  is_adjustment?: boolean;
+  external_ref?: string | null;
+  budget_bucket?: string;
   offline_pending?: boolean;
 }
 
@@ -114,6 +140,20 @@ export interface CashFlowAnalysis {
   lowest_projected_balance: number;
   lowest_balance_date: string;
   negative_risk: boolean;
+  pending_future_months_count?: number;
+  pending_future_months_amount?: number;
+  safe_to_spend?: number;
+  reserved_liquid_total?: number;
+  unspent_essential_budget?: number;
+  unidentified_card_count?: number;
+  next_action?: {
+    title: string;
+    detail: string;
+    severity: "info" | "warning" | "danger" | "ok";
+    amount?: number;
+    due_date?: string;
+  } | null;
+  calc_memory?: Record<string, number | string>;
   daily_series: CashFlowDailyPoint[];
   cards_summary: CardStatementSummary[];
   items: CashFlowItem[];
@@ -125,10 +165,15 @@ export interface CategoryBudgetItem {
   category: string;
   monthly_limit: number;
   spent: number;
+  already_paid?: number;
+  committed_pending?: number;
   remaining: number;
   used_pct: number;
   pace_ratio: number;
   projected_month_end: number;
+  projected_excess_brl?: number;
+  low_confidence?: boolean;
+  is_fixed_heavy?: boolean;
   status: "no_ritmo" | "acelerado" | "estourado";
 }
 
@@ -142,6 +187,12 @@ export interface BudgetsAnalysis {
   total_spent: number;
   items: CategoryBudgetItem[];
   unbudgeted_categories: { category: string; spent: number }[];
+  summary?: {
+    fixed_committed?: number;
+    variable_spent?: number;
+    unspent_essential_budget?: number;
+    projected_total?: number;
+  };
 }
 
 export interface MeMonthlyRecord {
@@ -183,13 +234,17 @@ export interface FatorRAnalysis {
   min_pro_labore_this_month: number;
   steady_state_pro_labore: number;
   comparison: {
+    current_actual?: FatorRBundle;
     anexo_iii: FatorRBundle;
+    anexo_iii_adjust?: FatorRBundle;
     anexo_v_min_prolabore: FatorRBundle;
     monthly_savings: number;
+    monthly_savings_vs_actual?: number;
     annual_savings: number;
     worth_switching: boolean;
   };
   guidance: string[];
+  disclaimer?: string;
   records: MeMonthlyRecord[];
 }
 
@@ -201,6 +256,8 @@ export interface PjDreAnalysis {
   realized_revenue: number;
   pending_revenue: number;
   das_provision: number;
+  das_already_scheduled_or_paid?: number;
+  additional_tax_reserve_needed?: number;
   pro_labore: number;
   inss_provision: number;
   irrf_provision: number;
@@ -260,18 +317,48 @@ export interface GoalItem {
   image_url: string;
   accent_color: string;
   notes: string;
+  funding_mode?: "reserved" | "external";
+  linked_account_id?: string | null;
+}
+
+export interface GoalContribution {
+  id: string;
+  goal_id: string;
+  account_id?: string | null;
+  amount: number;
+  entry_type: "transfer" | "external";
+  occurred_on: string;
+  notes: string;
+  created_at: string;
+}
+
+export interface GoalsReconciliation {
+  reserved_liquid_total: number;
+  external_goals_total: number;
+  total_liquid_accounts: number;
+  unassigned_liquid_cash: number;
+  is_over_allocated: boolean;
 }
 
 export interface EmergencyFundAnalysis {
   scope: FinanceScope;
+  target_mode?: EmergencyMode;
   monthly_essential_cost: number;
   target_months: number;
   recommended_target: number;
+  months_target_brl?: number;
+  manual_target_brl?: number;
   effective_target: number;
+  secondary_target?: number;
   current_amount: number;
   months_covered: number;
   progress_pct: number;
   gap_brl: number;
+  essential_breakdown?: {
+    description: string;
+    category: string;
+    amount: number;
+  }[];
   goal?: GoalItem | null;
 }
 
@@ -309,32 +396,88 @@ export interface ProjectionAnalysis {
   }[];
 }
 
+export type FolderArtPreset = "aurora" | "ember" | "dusk" | "glacier" | "verdant";
+
+export interface VaultFolder {
+  id: string;
+  scope: FinanceScope;
+  slug: string;
+  name: string;
+  description: string;
+  badge_tag: string;
+  art_preset: FolderArtPreset;
+  custom_colors: string;
+  art_style: "marble" | "streak";
+  seed: number;
+  label_placement: "bottom-left" | "top-left" | "top-right";
+  sort_order: number;
+  doc_count?: number;
+}
+
 export interface VaultDocument {
   id: string;
   scope: FinanceScope;
-  folder_key:
-    | "fiscal_me"
-    | "recibos_ia"
-    | "irpf_prolabore"
-    | "pessoal_docs"
-    | "recibos_pf"
-    | "garantias_pf";
+  folder_key: string;
+  folder_id?: string | null;
   name: string;
   meta: string;
   amount?: number | null;
   competence?: string;
   transaction_id?: string | null;
+  doc_type?: string;
+  due_date?: string | null;
+  notes?: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+  has_file?: boolean;
+  created_at?: string;
+}
+
+export interface StatementImportRow {
+  row_index: number;
+  external_ref: string;
+  occurred_on: string;
+  description: string;
+  amount: number;
+  tx_type: "expense" | "income";
+  cost_center: FinanceScope;
+  category: string;
+  payment_method: string;
+  is_fixed: boolean;
+  is_deductible_me: boolean;
+  ai_rationale: string;
+  is_duplicate: boolean;
+  selected: boolean;
+}
+
+export interface StatementParseResult {
+  file_name: string;
+  format: "OFX" | "CSV";
+  total_parsed: number;
+  duplicate_count: number;
+  ready_count: number;
+  rows: StatementImportRow[];
 }
 
 export interface DashboardPayload {
   scope: FinanceScope;
   month: string;
   user: UserProfile;
+  is_demo_mode?: boolean;
+  pending_review_count?: number;
   accounts: Account[];
-  bento: FinanceBentoData;
+  all_accounts?: Account[];
+  account_adjustments?: AccountAdjustment[];
+  bento: FinanceBentoData & {
+    payments_all_count?: number;
+    payments_all_total?: number;
+    has_investments?: boolean;
+  };
   cashflow: CashFlowAnalysis;
   budgets: BudgetsAnalysis;
   emergency_fund: EmergencyFundAnalysis;
+  goals_reconciliation?: GoalsReconciliation;
   pj_dre: PjDreAnalysis | null;
   fator_r: FatorRAnalysis;
   commitment: CommitmentAnalysis;
@@ -342,6 +485,7 @@ export interface DashboardPayload {
   goals: GoalItem[];
   transactions: Transaction[];
   credit_cards: CreditCardItem[];
+  vault_folders: VaultFolder[];
   vault_documents: VaultDocument[];
 }
 

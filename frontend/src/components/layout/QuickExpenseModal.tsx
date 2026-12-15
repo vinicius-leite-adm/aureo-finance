@@ -1,16 +1,17 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { Bot, Check, CreditCard, Sparkles, WifiOff, X } from "lucide-react";
-import { categorizeWithAI, createTransaction } from "../../lib/api";
-import { formatBRL } from "../../lib/format";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, Bot, Check, CreditCard, Paperclip, Sparkles, WifiOff, X } from "lucide-react";
+import { categorizeWithAI, createTransaction, updateTransaction, uploadVaultDoc } from "../../lib/api";
+import { formatBRL, formatMonthLabel } from "../../lib/format";
 import type { AiCategorizationResult, CreditCardItem, FinanceScope, Transaction } from "../../types/finance";
 
 interface QuickExpenseModalProps {
   open: boolean;
   activeScope: FinanceScope;
   creditCards: CreditCardItem[];
+  editingTx?: Transaction | null;
   isOnline: boolean;
   onClose: () => void;
-  onCreated: (tx: Transaction, queuedOffline: boolean) => void;
+  onSaved: (tx: Transaction, queuedOffline: boolean) => void;
 }
 
 const CATEGORIES_PF = [
@@ -40,15 +41,31 @@ const CATEGORIES_PJ = [
   "Outros",
 ];
 
+function previewCardStatementMonth(purchaseIso: string, closingDay: number, dueDay: number): { month: string; dueDateLabel: string } {
+  const parts = purchaseIso.slice(0, 10).split("-").map(Number);
+  if (parts.length !== 3 || !parts[0]) return { month: "", dueDateLabel: "" };
+  const [yr0, mo0, day0] = parts;
+  let offset = 0;
+  if (day0 >= closingDay) offset += 1;
+  if (dueDay < closingDay) offset += 1;
+  const total = yr0 * 12 + (mo0 - 1) + offset;
+  const yr = Math.floor(total / 12);
+  const mo = (total % 12) + 1;
+  const ym = `${String(yr).padStart(4, "0")}-${String(mo).padStart(2, "0")}`;
+  return { month: ym, dueDateLabel: `dia ${dueDay} de ${formatMonthLabel(ym)}` };
+}
+
 export function QuickExpenseModal({
   open,
   activeScope,
   creditCards,
+  editingTx,
   isOnline,
   onClose,
-  onCreated,
+  onSaved,
 }: QuickExpenseModalProps) {
   const todayStr = () => new Date().toISOString().slice(0, 10);
+  const isEditing = Boolean(editingTx);
 
   const [mode, setMode] = useState<"ai" | "manual">("ai");
   const [rawText, setRawText] = useState("");
@@ -70,36 +87,78 @@ export function QuickExpenseModal({
   const [isDeductibleMe, setIsDeductibleMe] = useState(activeScope === "PJ_ME");
   const [occurredOn, setOccurredOn] = useState(todayStr);
   const [dueDate, setDueDate] = useState(todayStr);
+  const [applyToSeries, setApplyToSeries] = useState(false);
+  const [attachFile, setAttachFile] = useState<File | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) return;
-    setCostCenter(activeScope);
-    setCategory(activeScope === "PJ_ME" ? "Software & Cloud" : "Alimentação");
-    setIsDeductibleMe(activeScope === "PJ_ME");
-    setCreditCardId("");
-    setInstallmentTotal(1);
-    setStatus("paid");
-    const td = todayStr();
-    setOccurredOn(td);
-    setDueDate(td);
     setError("");
-  }, [open, activeScope]);
+    setAiPreview(null);
+    setRawText("");
+    setApplyToSeries(false);
+    setAttachFile(null);
+
+    if (editingTx) {
+      setMode("manual");
+      setDescription(editingTx.description);
+      setAmount(String(editingTx.amount));
+      setTxType(editingTx.tx_type === "income" ? "income" : "expense");
+      setCostCenter(editingTx.cost_center);
+      setCategory(editingTx.category);
+      setStatus(editingTx.status);
+      setPaymentMethod(editingTx.payment_method || "pix");
+      setCreditCardId(editingTx.credit_card_id || "");
+      setInstallmentTotal(1);
+      setIsFixed(Boolean(editingTx.is_fixed));
+      setIsDeductibleMe(Boolean(editingTx.is_deductible_me) && editingTx.cost_center === "PJ_ME" && editingTx.tx_type === "expense");
+      setOccurredOn(String(editingTx.occurred_on).slice(0, 10));
+      setDueDate(String(editingTx.due_date || editingTx.occurred_on).slice(0, 10));
+    } else {
+      setMode("ai");
+      setDescription("");
+      setAmount("");
+      setTxType("expense");
+      setCostCenter(activeScope);
+      setCategory(activeScope === "PJ_ME" ? "Software & Cloud" : "Alimentação");
+      setIsDeductibleMe(activeScope === "PJ_ME");
+      setCreditCardId("");
+      setPaymentMethod("pix");
+      setInstallmentTotal(1);
+      setStatus("paid");
+      const td = todayStr();
+      setOccurredOn(td);
+      setDueDate(td);
+    }
+  }, [open, activeScope, editingTx]);
 
   const scopedCards = useMemo(
     () => creditCards.filter((c) => c.scope === costCenter),
     [creditCards, costCenter],
   );
 
+  const selectedCard = useMemo(
+    () => scopedCards.find((c) => c.id === creditCardId) || null,
+    [scopedCards, creditCardId],
+  );
+
   if (!open) return null;
 
   const categories = costCenter === "PJ_ME" ? CATEGORIES_PJ : CATEGORIES_PF;
   const numericAmount = Number(String(amount).replace(",", ".")) || 0;
+  const td = todayStr();
+  const futurePaidWarning = status === "paid" && (dueDate || occurredOn) > td && !creditCardId;
+  const cardCyclePreview = selectedCard
+    ? previewCardStatementMonth(occurredOn, selectedCard.closing_day, selectedCard.due_day)
+    : null;
 
   const handleSelectCard = (cid: string) => {
     setCreditCardId(cid);
     if (cid) {
       setPaymentMethod("cartao_credito");
       setStatus("pending");
+    } else if (paymentMethod === "cartao_credito") {
+      setPaymentMethod("pix");
     }
   };
 
@@ -117,9 +176,10 @@ export function QuickExpenseModal({
       setCategory(result.category);
       setPaymentMethod(result.payment_method);
       setIsFixed(result.is_fixed);
-      setIsDeductibleMe(result.is_deductible_me);
+      setIsDeductibleMe(Boolean(result.is_deductible_me) && result.cost_center === "PJ_ME" && result.tx_type === "expense");
       setOccurredOn(result.occurred_on);
       setDueDate(result.occurred_on);
+      if (result.occurred_on > td) setStatus("pending");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Não foi possível categorizar agora.");
     } finally {
@@ -136,6 +196,31 @@ export function QuickExpenseModal({
     setSaving(true);
     setError("");
     try {
+      const canDeduct = costCenter === "PJ_ME" && txType === "expense" && isDeductibleMe;
+
+      if (editingTx) {
+        const res = await updateTransaction(editingTx.id, {
+          description: description.trim(),
+          amount: numericAmount,
+          tx_type: txType,
+          category,
+          cost_center: costCenter,
+          payment_method: creditCardId ? "cartao_credito" : paymentMethod,
+          is_fixed: isFixed,
+          is_recurring: isFixed,
+          is_deductible_me: canDeduct,
+          status,
+          due_date: dueDate || occurredOn,
+          occurred_on: occurredOn,
+          credit_card_id: creditCardId || null,
+          needs_review: false,
+          apply_to_series: applyToSeries,
+        });
+        onSaved(res.transaction, false);
+        onClose();
+        return;
+      }
+
       const payload: Omit<Transaction, "id"> & { installment_total?: number } = {
         description: description.trim(),
         amount: numericAmount,
@@ -147,9 +232,9 @@ export function QuickExpenseModal({
         is_fixed: isFixed,
         is_recurring: isFixed,
         recurrence_day: isFixed ? Number((dueDate || occurredOn).slice(8, 10)) || 10 : null,
-        is_deductible_me: isDeductibleMe,
+        is_deductible_me: canDeduct,
         status,
-        due_date: dueDate || occurredOn,
+        due_date: creditCardId ? occurredOn : dueDate || occurredOn,
         credit_card_id: creditCardId || null,
         installment_total: txType === "expense" ? installmentTotal : 1,
         source: aiPreview ? "ai_form" : "manual",
@@ -164,11 +249,21 @@ export function QuickExpenseModal({
         client_mutation_id: res.client_mutation_id,
         offline_pending: res.queued,
       };
-      onCreated(createdTx, res.queued);
-      setRawText("");
-      setAiPreview(null);
-      setDescription("");
-      setAmount("");
+
+      if (attachFile && !res.queued && res.response?.transaction?.id) {
+        const fd = new FormData();
+        fd.append("file", attachFile);
+        fd.append("scope", costCenter);
+        fd.append("folder_key", costCenter === "PJ_ME" ? "recibos_ia" : "recibos_pf");
+        fd.append("name", `Comprovante · ${description.trim()}`);
+        fd.append("doc_type", "comprovante");
+        fd.append("amount", String(numericAmount));
+        fd.append("competence", occurredOn.slice(0, 7));
+        fd.append("transaction_id", res.response.transaction.id);
+        await uploadVaultDoc(fd).catch(() => undefined);
+      }
+
+      onSaved(createdTx, res.queued);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao salvar lançamento.");
@@ -177,12 +272,16 @@ export function QuickExpenseModal({
     }
   };
 
+  const hasSeries = Boolean(editingTx && (editingTx.installment_group_id || editingTx.is_recurring || editingTx.is_fixed));
+
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/80 p-0 sm:p-4 backdrop-blur-md">
       <div className="aureo-card-solid w-full max-w-xl max-h-[92dvh] overflow-y-auto p-5 sm:p-6 text-zinc-100 shadow-2xl rounded-b-none sm:rounded-[28px]">
         <div className="flex items-center justify-between gap-4 border-b border-white/10 pb-3.5">
           <div>
-            <h2 className="text-lg font-semibold tracking-tight text-white">Novo Lançamento</h2>
+            <h2 className="text-lg font-semibold tracking-tight text-white">
+              {isEditing ? "Editar Lançamento" : "Novo Lançamento"}
+            </h2>
             <p className="text-xs text-zinc-400">
               {isOnline ? "Sincronização imediata · Contexto " : "Offline (IndexedDB) · Contexto "}
               <strong className={costCenter === "PJ_ME" ? "text-indigo-300" : "text-[#E8FF1F]"}>
@@ -194,35 +293,37 @@ export function QuickExpenseModal({
             type="button"
             onClick={onClose}
             aria-label="Fechar modal"
-            className="flex h-8 w-8 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-zinc-400 hover:text-white cursor-pointer"
+            className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-zinc-400 hover:text-white cursor-pointer"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="mt-4 grid grid-cols-2 gap-1 rounded-2xl border border-white/10 bg-white/[0.04] p-1">
-          <button
-            type="button"
-            onClick={() => setMode("ai")}
-            className={`flex items-center justify-center gap-2 rounded-xl py-2 text-xs font-semibold transition-colors cursor-pointer ${
-              mode === "ai" ? "bg-white text-black" : "text-zinc-400 hover:text-white"
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>Texto Livre · IA</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode("manual")}
-            className={`rounded-xl py-2 text-xs font-semibold transition-colors cursor-pointer ${
-              mode === "manual" ? "bg-white text-black" : "text-zinc-400 hover:text-white"
-            }`}
-          >
-            Formulário Completo
-          </button>
-        </div>
+        {!isEditing && (
+          <div className="mt-4 grid grid-cols-2 gap-1 rounded-2xl border border-white/10 bg-white/[0.04] p-1">
+            <button
+              type="button"
+              onClick={() => setMode("ai")}
+              className={`flex items-center justify-center gap-2 rounded-xl py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                mode === "ai" ? "bg-white text-black" : "text-zinc-400 hover:text-white"
+              }`}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              <span>Texto Livre · IA</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode("manual")}
+              className={`rounded-xl py-2 text-xs font-semibold transition-colors cursor-pointer ${
+                mode === "manual" ? "bg-white text-black" : "text-zinc-400 hover:text-white"
+              }`}
+            >
+              Formulário Completo
+            </button>
+          </div>
+        )}
 
-        {mode === "ai" && (
+        {!isEditing && mode === "ai" && (
           <div className="mt-4 space-y-2.5 rounded-2xl border border-white/10 bg-white/[0.03] p-3.5">
             <label className="block text-xs font-medium text-zinc-300">
               Descreva como enviaria no WhatsApp:
@@ -287,7 +388,7 @@ export function QuickExpenseModal({
             </div>
             <div>
               <label className="mb-1 block text-xs text-zinc-400">
-                {installmentTotal > 1 ? "Valor Total (R$)" : "Valor (R$)"}
+                {installmentTotal > 1 && !isEditing ? "Valor Total (R$)" : "Valor (R$)"}
               </label>
               <input
                 type="number"
@@ -307,7 +408,14 @@ export function QuickExpenseModal({
               <label className="mb-1 block text-xs text-zinc-400">Tipo</label>
               <select
                 value={txType}
-                onChange={(e) => setTxType(e.target.value as "expense" | "income")}
+                onChange={(e) => {
+                  const next = e.target.value as "expense" | "income";
+                  setTxType(next);
+                  if (next === "income") {
+                    setCreditCardId("");
+                    setIsDeductibleMe(false);
+                  }
+                }}
                 className="w-full rounded-xl border border-white/12 bg-zinc-900 px-2.5 py-2 text-xs text-white"
               >
                 <option value="expense">Saída / Despesa</option>
@@ -322,7 +430,7 @@ export function QuickExpenseModal({
                   const next = e.target.value as FinanceScope;
                   setCostCenter(next);
                   setCreditCardId("");
-                  setIsDeductibleMe(next === "PJ_ME");
+                  setIsDeductibleMe(next === "PJ_ME" && txType === "expense");
                 }}
                 className="w-full rounded-xl border border-white/12 bg-zinc-900 px-2.5 py-2 text-xs text-white"
               >
@@ -357,10 +465,12 @@ export function QuickExpenseModal({
             </div>
           </div>
 
-          {/* Linha de Fluxo de Caixa: Vencimento + Cartão + Parcelamento */}
+          {/* Datas, Cartão e Parcelamento */}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 rounded-2xl border border-white/10 bg-white/[0.025] p-3">
             <div>
-              <label className="mb-1 block text-[11px] text-zinc-400">Vencimento / Data</label>
+              <label className="mb-1 block text-[11px] text-zinc-400">
+                {creditCardId ? "Data da Compra" : "Vencimento / Data"}
+              </label>
               <input
                 type="date"
                 value={dueDate}
@@ -392,7 +502,7 @@ export function QuickExpenseModal({
               </div>
             )}
 
-            {txType === "expense" && (
+            {!isEditing && txType === "expense" && (
               <div className="col-span-2 sm:col-span-1">
                 <label className="mb-1 block text-[11px] text-zinc-400">Parcelas</label>
                 <select
@@ -411,7 +521,30 @@ export function QuickExpenseModal({
             )}
           </div>
 
-          {installmentTotal > 1 && numericAmount > 0 && (
+          {!isEditing && cardCyclePreview && (
+            <div className="rounded-xl border border-white/12 bg-white/[0.04] px-3 py-2 text-xs text-zinc-300">
+              Ciclo {selectedCard?.name}: fecha dia {selectedCard?.closing_day} → entra na fatura de{" "}
+              <strong className="text-white">{cardCyclePreview.dueDateLabel}</strong>.
+            </div>
+          )}
+
+          {futurePaidWarning && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              <span className="flex items-center gap-1.5">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                Data futura marcada como já liquidada.
+              </span>
+              <button
+                type="button"
+                onClick={() => setStatus("pending")}
+                className="shrink-0 font-semibold underline cursor-pointer"
+              >
+                Mudar para Pendente
+              </button>
+            </div>
+          )}
+
+          {!isEditing && installmentTotal > 1 && numericAmount > 0 && (
             <div className="rounded-xl border border-indigo-400/25 bg-indigo-500/10 px-3 py-2 text-xs text-indigo-200 aureo-mono">
               Projeção automática: {installmentTotal}x de {formatBRL(numericAmount / installmentTotal)}/mês no Fluxo de Caixa
             </div>
@@ -425,9 +558,9 @@ export function QuickExpenseModal({
                 onChange={(e) => setIsFixed(e.target.checked)}
                 className="h-4 w-4 rounded border-white/20 accent-[#E8FF1F]"
               />
-              <span>Despesa fixa / recorrente mensal</span>
+              <span>{txType === "income" ? "Receita recorrente mensal" : "Despesa fixa / recorrente mensal"}</span>
             </label>
-            {costCenter === "PJ_ME" && (
+            {costCenter === "PJ_ME" && txType === "expense" && (
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"
@@ -438,7 +571,44 @@ export function QuickExpenseModal({
                 <span>Dedutível operacional ME</span>
               </label>
             )}
+            {hasSeries && (
+              <label className="flex items-center gap-2 cursor-pointer text-[#E8FF1F]">
+                <input
+                  type="checkbox"
+                  checked={applyToSeries}
+                  onChange={(e) => setApplyToSeries(e.target.checked)}
+                  className="h-4 w-4 rounded border-white/20 accent-[#E8FF1F]"
+                />
+                <span>Aplicar às próximas parcelas/recorrências pendentes</span>
+              </label>
+            )}
           </div>
+
+          {!isEditing && isOnline && (
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2 text-xs">
+              <input
+                ref={fileRef}
+                type="file"
+                accept=".pdf,.png,.jpg,.jpeg,.webp,.xml"
+                onChange={(e) => {
+                  setAttachFile(e.target.files?.[0] || null);
+                  e.target.value = "";
+                }}
+                className="hidden"
+              />
+              <span className="text-zinc-400 truncate">
+                {attachFile ? `Anexo pronto p/ Cofre: ${attachFile.name}` : "Anexar comprovante direto no Cofre (opcional)"}
+              </span>
+              <button
+                type="button"
+                onClick={() => fileRef.current?.click()}
+                className="flex shrink-0 items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-white/10 cursor-pointer"
+              >
+                <Paperclip className="h-3 w-3" />
+                <span>{attachFile ? "Trocar" : "Anexar PDF/Foto"}</span>
+              </button>
+            </div>
+          )}
 
           {error && <p className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300">{error}</p>}
 
@@ -460,7 +630,15 @@ export function QuickExpenseModal({
                 className="flex items-center gap-1.5 rounded-xl bg-[#E8FF1F] px-4 py-2 text-xs font-semibold text-black disabled:opacity-50 cursor-pointer"
               >
                 {!isOnline ? <WifiOff className="h-3.5 w-3.5" /> : <Check className="h-3.5 w-3.5" />}
-                <span>{saving ? "Salvando..." : isOnline ? "Salvar Lançamento" : "Enfileirar Offline"}</span>
+                <span>
+                  {saving
+                    ? "Salvando..."
+                    : isEditing
+                      ? "Atualizar Lançamento"
+                      : isOnline
+                        ? "Salvar Lançamento"
+                        : "Enfileirar Offline"}
+                </span>
               </button>
             </div>
           </div>
