@@ -312,7 +312,7 @@ export function AppShell({
 
           <div className="flex md:hidden w-full items-center justify-between text-xs">
             <span className="text-[11px] text-zinc-400 truncate">
-              {isPj ? user.company_name : `PF · ${user.name.split(" ")[0]}`}
+              {isPj ? user.company_name : `PF · ${user.name}`}
             </span>
             <div className="flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-1">
               <button
@@ -340,7 +340,9 @@ export function AppShell({
       {/* Banner discreto Modo Demonstração */}
       {isDemoMode && (
         <div className="border-b border-amber-400/20 bg-amber-500/[0.07] px-3 py-1.5 text-center text-[11px] text-amber-200">
-          <span>Você está visualizando dados de demonstração PF/PJ.</span>{" "}
+          <span>
+            Painel demo de <strong className="text-amber-100">{user.name}</strong> ({isPj ? user.company_name : "PF/PJ"}) — você está visualizando dados de demonstração.
+          </span>{" "}
           {onOpenDemoCleanup && (
             <button
               type="button"

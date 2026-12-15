@@ -576,6 +576,10 @@ class Database:
         )
         existing_any = self.fetchone(f"SELECT {cols} FROM users ORDER BY created_at ASC LIMIT 1")
         if existing_any:
+            self.execute("UPDATE users SET name = %s WHERE name = %s", ("Vinicius Leite", "Marina Costa"))
+            self.execute("UPDATE users SET company_name = %s WHERE company_name = %s", ("Vexacode ME", "Costa Studio Digital ME"))
+            self.execute("UPDATE transactions SET subcategory = %s WHERE subcategory = %s", ("Retirada Sócio", "Retirada Sócia"))
+            existing_any = self.fetchone(f"SELECT {cols} FROM users WHERE id = %s", (existing_any["id"],)) or existing_any
             return existing_any
         user_id = str(uuid.uuid4())
         now = _now_iso()
@@ -591,9 +595,9 @@ class Database:
             (
                 user_id,
                 demo_email,
-                "Marina Costa",
+                "Vinicius Leite",
                 _hash_password_seed("aureo123"),
-                "Costa Studio Digital ME",
+                "Vexacode ME",
                 "42.819.340/0001-12",
                 "simples_anexo_v_fator_r",
                 13200.00,
@@ -978,7 +982,7 @@ class Database:
             return date(d.year, d.month, min(day_num, 28)).isoformat()
 
         seed_txs = [
-            ("Pró-labore ME · Competência", 5400.00, "income", "Pró-Labore", "Retirada Sócia", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(0, 5)),
+            ("Pró-labore ME · Competência", 5400.00, "income", "Pró-Labore", "Retirada Sócio", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(0, 5)),
             ("Distribuição de Lucros ME", 7800.00, "income", "Distribuição de Lucros", "Isento IR", "PF", "pix", False, True, 10, False, "manual", None, "", month_day(0, 10)),
             ("NF-e #418 · Consultoria Produto", 14200.00, "income", "Faturamento Serviços", "B2B", "PJ_ME", "pix", False, False, None, False, "manual", None, "", month_day(0, 8)),
             ("NF-e #419 · Sprint Arquitetura", 7600.00, "income", "Faturamento Serviços", "B2B", "PJ_ME", "ted", False, False, None, False, "manual", None, "", month_day(0, 12)),
@@ -993,12 +997,12 @@ class Database:
             ("Almoço cliente café reuniões", 148.50, "expense", "Alimentação Corporativa", "Reunião Cliente", "PJ_ME", "pix", False, False, None, True, "whatsapp", 0.91, "Despesa comercial com cliente alocada na PJ/ME.", month_day(0, 11)),
             ("Academia SmartFit", 139.90, "expense", "Bem-Estar", "Academia", "PF", "pix", True, True, 7, False, "manual", None, "", month_day(0, 7)),
             ("Uber aeroporto visita técnica", 86.40, "expense", "Transporte & Mobilidade", "Aplicativo", "PJ_ME", "pix", False, False, None, True, "n8n", 0.93, "Deslocamento profissional para atendimento PJ.", month_day(0, 13)),
-            ("Pró-labore ME · Competência", 5200.00, "income", "Pró-Labore", "Retirada Sócia", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(1, 5)),
+            ("Pró-labore ME · Competência", 5200.00, "income", "Pró-Labore", "Retirada Sócio", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(1, 5)),
             ("Distribuição de Lucros ME", 7400.00, "income", "Distribuição de Lucros", "Isento IR", "PF", "pix", False, True, 10, False, "manual", None, "", month_day(1, 10)),
             ("Aluguel Apartamento", 2650.00, "expense", "Moradia", "Aluguel", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(1, 5)),
             ("Supermercado Carrefour", 1120.40, "expense", "Alimentação", "Supermercado", "PF", "pix", False, False, None, False, "manual", None, "", month_day(1, 16)),
             ("Contabilidade Digital ME", 389.00, "expense", "Contabilidade & Tributos", "Honorários", "PJ_ME", "boleto", True, True, 8, True, "manual", None, "", month_day(1, 8)),
-            ("Pró-labore ME · Competência", 5200.00, "income", "Pró-Labore", "Retirada Sócia", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(2, 5)),
+            ("Pró-labore ME · Competência", 5200.00, "income", "Pró-Labore", "Retirada Sócio", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(2, 5)),
             ("Distribuição de Lucros ME", 7100.00, "income", "Distribuição de Lucros", "Isento IR", "PF", "pix", False, True, 10, False, "manual", None, "", month_day(2, 10)),
             ("Aluguel Apartamento", 2650.00, "expense", "Moradia", "Aluguel", "PF", "pix", True, True, 5, False, "manual", None, "", month_day(2, 5)),
             ("Restaurante & Lazer", 790.00, "expense", "Lazer & Restaurantes", "Jantar", "PF", "pix", False, False, None, False, "manual", None, "", month_day(2, 20)),

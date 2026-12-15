@@ -81,7 +81,7 @@ def _local_fallback_categorize(raw_text: str, amount_hint: Optional[float] = Non
 
     if tx_type == "income":
         if "pró-labore" in low or "pro-labore" in low:
-            category, subcategory, cost_center, is_fixed = "Pró-Labore", "Retirada Sócia", "PF", True
+            category, subcategory, cost_center, is_fixed = "Pró-Labore", "Retirada Sócio", "PF", True
             rationale = "Receita de pró-labore identificada; compõe base do Fator R."
         else:
             category, subcategory, cost_center = "Faturamento Serviços", "Receita Bruta ME", "PJ_ME"

@@ -1104,7 +1104,7 @@ def transfer_pj_to_pf(req: TransferPjToPfRequest, user: dict[str, Any] = Depends
                 "amount": req.amount,
                 "tx_type": "expense",
                 "category": cat,
-                "subcategory": req.notes or "Retirada Sócia",
+                "subcategory": req.notes or "Retirada Sócio",
                 "cost_center": "PJ_ME",
                 "payment_method": "pix",
                 "is_fixed": is_pro,

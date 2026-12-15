@@ -152,6 +152,8 @@ class AureoApiV3Tests(unittest.TestCase):
         headers = self._auth_headers()
         st_ok, me = self._req("GET", "/api/auth/me", headers=headers)
         self.assertEqual(st_ok, 200)
+        self.assertEqual(me["user"]["name"], "Vinicius Leite")
+        self.assertEqual(me["user"]["company_name"], "Vexacode ME")
         self.assertIn("emergency_mode_pf", me["user"])
         self.assertIn("include_pro_labore_in_runway", me["user"])
 
@@ -632,10 +634,24 @@ class AureoApiV3Tests(unittest.TestCase):
             CREATE TABLE sync_log (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, client_mutation_id TEXT UNIQUE NOT NULL, entity_type TEXT NOT NULL, operation TEXT NOT NULL, entity_id TEXT, status TEXT NOT NULL, processed_at TEXT NOT NULL);
             """
         )
+        conn.execute(
+            "INSERT INTO users (id, email, name, password_hash, company_name, cnpj, tax_regime, monthly_income_target, avatar_url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("legacy-u1", "demo@aureo.app", "Marina Costa", "hash", "Costa Studio Digital ME", "42.819.340/0001-12", "simples_anexo_v_fator_r", 13200.0, "", "2025-01-01T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO transactions (id, user_id, description, amount, tx_type, category, subcategory, cost_center, source, occurred_on, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("legacy-t1", "legacy-u1", "Pró-labore ME", 5400.0, "income", "Pró-Labore", "Retirada Sócia", "PF", "manual", "2025-01-05", "2025-01-05T00:00:00Z", "2025-01-05T00:00:00Z"),
+        )
+        conn.commit()
         conn.close()
         upgraded = Database(database_url="", sqlite_path=v1_db_path)
         folders = upgraded.fetchall("SELECT * FROM vault_folders")
         self.assertGreaterEqual(len(folders), 6)
+        migrated_user = upgraded.fetchone("SELECT name, company_name FROM users WHERE id = %s", ("legacy-u1",))
+        self.assertEqual(migrated_user["name"], "Vinicius Leite")
+        self.assertEqual(migrated_user["company_name"], "Vexacode ME")
+        migrated_tx = upgraded.fetchone("SELECT subcategory FROM transactions WHERE id = %s", ("legacy-t1",))
+        self.assertEqual(migrated_tx["subcategory"], "Retirada Sócio")
 
     def test_11_account_adjustment_audit_and_reset_demo_mode(self):
         headers = self._auth_headers()

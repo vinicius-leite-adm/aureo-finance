@@ -50,7 +50,7 @@ export function OverviewView({ dashboard, scope, hideValues = false, onNavigate 
               className={`h-2 w-2 rounded-full ${isPj ? "bg-indigo-400" : "bg-[#E8FF1F]"}`}
             />
             <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Painel Executivo · {formatMonthLabel(dashboard.month, true)}
+              Painel Executivo · {isPj ? dashboard.user.company_name : dashboard.user.name} · {formatMonthLabel(dashboard.month, true)}
             </span>
           </div>
           <button
@@ -311,7 +311,7 @@ export function OverviewView({ dashboard, scope, hideValues = false, onNavigate 
         subtitle={
           isPj
             ? `${dashboard.user.company_name} · CNPJ ${dashboard.user.cnpj}`
-            : `Olá, ${dashboard.user.name.split(" ")[0]} · Patrimônio e Caixa Pessoal (${formatDateBR(new Date().toISOString())})`
+            : `Olá, ${dashboard.user.name} · Patrimônio e Caixa Pessoal (${formatDateBR(new Date().toISOString())})`
         }
         avatar={dashboard.user.avatar_url || undefined}
         avatarAlt={dashboard.user.name}

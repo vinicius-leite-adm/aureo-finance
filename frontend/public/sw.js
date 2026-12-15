@@ -1,5 +1,5 @@
-const CACHE_SHELL = "aureo-shell-v3";
-const CACHE_API = "aureo-api-v3";
+const CACHE_SHELL = "aureo-shell-v3.1";
+const CACHE_API = "aureo-api-v3.1";
 const DB_NAME = "aureo-offline-db";
 const DB_VERSION = 1;
 const STORE_OUTBOX = "outbox";
